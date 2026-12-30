@@ -1,0 +1,23 @@
+// Prints every module a file imports. The example in README.md.
+namespace tools.imports
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    for path in std.os.args() {
+        let source = std.sys.Fs.read_text(path)?
+        let tree = javascript.parse(source) catch {
+            error => {
+                std.sys.Stdio.eprintln("$path:${error.render(source)}")
+                return 1
+            }
+        }
+        for node in tree.nodes() {
+            let module = match node.data {
+                .ImportDeclaration { source: module, .. } | .ImportExpression { source: module, .. } |
+                    .ExportAllDeclaration { source: module, .. } => module
+                _ => continue
+            }
+            if tree.data(module) is .StringLiteral(name) { tools.say(tree.text(name))? }
+        }
+    }
+    0
+}

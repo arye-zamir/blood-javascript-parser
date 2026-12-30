@@ -1,0 +1,31 @@
+// Verifies what docs/design.md promises about every tree. See docs/development.md.
+namespace tools
+
+pub fn tree_fault(tree: javascript.Tree) -> Option<str> {
+    let nodes = tree.nodes()
+    let parents: Vec<u32> = Vec.filled(nodes.len(), 0)
+    let fault: Option<str> = .None
+    for index in 0..nodes.len() {
+        let id = tree.id_at(index)
+        let parent = nodes[index]
+        let latest_start = parent.start
+        tree.for_each_child(id) { child =>
+            let at = child.index()
+            parents[at] += 1
+            let node = nodes[at]
+            if at >= index {
+                fault = .Some("node $at does not precede its parent $index")
+            } else if node.start < latest_start {
+                fault = .Some("node $at starts before its parent $index or an earlier sibling")
+            } else if node.end > parent.end || node.start > node.end {
+                fault = .Some("node $at (${node.start}..${node.end}) leaves its parent $index (${parent.start}..${parent.end})")
+            }
+            latest_start = node.start
+        }
+    }
+    for index in 0..nodes.len() {
+        let expected: u32 = if index + 1 == nodes.len() { 0 } else { 1 }
+        if parents[index] != expected { return .Some("node $index has ${parents[index]} parents: ${nodes[index].data}") }
+    }
+    fault
+}

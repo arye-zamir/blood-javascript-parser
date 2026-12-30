@@ -1,0 +1,98 @@
+// Parses damaged programs to show that nothing makes the parser trap. See docs/development.md.
+namespace tools.mutate
+
+const GOALS: [javascript.Goal; 3] = [.Module, .Script, .CommonJs]
+const MULTIPLIER: u64 = 6364136223846793005
+const INCREMENT: u64 = 1442695040888963407
+const LONGEST_CUT: u64 = 24
+const DAMAGES: u64 = 4
+const CHUNK: u64 = 16
+const DONOR_DISTANCE: u64 = 7919
+
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+priv struct Tally { accepted: u64, refused: u64, faults: Vec<str> }
+
+priv fn Dice.below(mut dice: Dice, bound: u64) -> u64 {
+    dice.state = dice.state.wrapping_mul(MULTIPLIER).wrapping_add(INCREMENT)
+    (dice.state >> 33) % std.num.max(bound, 1)
+}
+
+priv fn damage(text: [u8], donor: [u8], mut dice: Dice) -> std.bytes.Bytes {
+    let at = dice.below(text.len())
+    let cut = std.num.min(at + dice.below(LONGEST_CUT), text.len())
+    let from = dice.below(donor.len())
+    let to = std.num.min(from + dice.below(LONGEST_CUT), donor.len())
+    let out = std.bytes.Bytes.with_capacity(text.len() + LONGEST_CUT)
+    out.push_bytes(text[0..at])
+    match dice.below(DAMAGES) {
+        0 => {}
+        1 => out.push_bytes(text[cut..text.len()])
+        2 => {
+            out.push_bytes(donor[from..to])
+            out.push_bytes(text[at..text.len()])
+        }
+        _ => {
+            out.push_bytes(donor[from..to])
+            out.push_bytes(text[cut..text.len()])
+        }
+    }
+    move out
+}
+
+priv fn attack(path: str, donor_path: str, rounds: u64, seed: u64) -> Tally needs { std.sys.Fs } {
+    let tally = Tally { accepted: 0, refused: 0, faults: [] }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let other: Option<str> = try std.sys.Fs.read_text(donor_path)
+    let .Some(original) = text else { return tally }
+    let .Some(donor) = other else { return tally }
+    let dice = Dice { state: seed }
+    for _ in 0..rounds {
+        let damaged = std.text.from_utf8_lossy(damage(original, donor, mut dice)).clone()
+        for goal in GOALS {
+            match try javascript.parse(damaged, javascript.Options { goal }) {
+                .Err(error) => {
+                    tally.refused += 1
+                    if error.at.to_u64() > damaged.len() { tally.faults.push("$path: error outside the source") }
+                }
+                .Ok(tree) => {
+                    tally.accepted += 1
+                    if tools.tree_fault(tree) is .Some(fault) { tally.faults.push("$path: $fault\n$damaged") }
+                    if tree.to_estree(damaged).is_empty() { tally.faults.push("$path: nothing written") }
+                }
+            }
+        }
+    }
+    move tally
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() != 3 {
+        std.sys.Stdio.eprintln("usage: mutate DIRECTORY ROUNDS SEED")
+        return 2
+    }
+    let files = tools.script_files(args[0])?
+    let rounds = std.num.parse_u64(args[1])?
+    let seed = std.num.parse_u64(args[2])?
+    let indexes: Vec<u64> = []
+    for i in 0..files.len() { indexes.push(i) }
+    let tallies = provide { std.tasks.PoolTasks } {
+        std.tasks.par_map_dynamic(indexes, CHUNK) { i =>
+            let donor = files[(i + DONOR_DISTANCE) % files.len()]
+            attack(files[i], donor, rounds, seed.wrapping_add(i.wrapping_mul(MULTIPLIER)))
+        }
+    }
+    let accepted: u64 = 0
+    let refused: u64 = 0
+    let faults: u64 = 0
+    for tally in tallies {
+        accepted += tally.accepted
+        refused += tally.refused
+        faults += tally.faults.len()
+        for fault in tally.faults { tools.say(fault)? }
+    }
+    tools.say("accepted $accepted, refused $refused, faults $faults")?
+    if faults == 0 { 0 } else { 1 }
+}

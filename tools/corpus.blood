@@ -1,0 +1,46 @@
+// Finds the JavaScript files the tools run on. See docs/development.md.
+namespace tools
+
+const EXTENSIONS: [str; 3] = [".js", ".mjs", ".cjs"]
+
+pub fn script_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    let waiting: Vec<str> = [root.clone()]
+    while (try waiting.pop()) is .Ok(dir) {
+        for entry in std.sys.Fs.list(dir)? {
+            let path = "$dir/${entry.name}"
+            if entry.kind == .Dir {
+                waiting.push(path)
+            } else if entry.kind == .File && EXTENSIONS.any({ extension => entry.name.ends_with(extension) }) {
+                found.push(path)
+            }
+        }
+    }
+    found.sort()
+    move found
+}
+
+pub fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+const META_OPEN: str = "/*---"
+const META_CLOSE: str = "---*/"
+
+pub struct Meta { pub flags: str, pub must_fail: bool }
+
+priv fn section(meta: str, key: str) -> str {
+    let out = ""
+    let is_inside = false
+    for line in meta.lines() {
+        let starts_key = !line.is_empty() && !line.starts_with(" ") && !line.starts_with("-")
+        if starts_key { is_inside = line.starts_with(key) }
+        if is_inside { out.push("$line\n") }
+    }
+    move out
+}
+
+pub fn read_meta(source: str) -> Meta {
+    let from = source.find(META_OPEN) catch { NotFound => source.len() }
+    let to = source.find(META_CLOSE) catch { NotFound => source.len() }
+    let meta = if from < to { source[from..to].clone() } else { "" }
+    Meta { flags: section(meta, "flags:"), must_fail: section(meta, "negative:").contains("phase: parse") }
+}

@@ -1,0 +1,115 @@
+// Finds how much nesting fits in the stack. See docs/development.md.
+namespace tools.nesting
+
+const UNLIMITED: u32 = 4000000000
+const FIRST_GUESS: u64 = 1024
+const LARGEST_GUESS: u64 = 131072
+
+priv struct Shape { name: str, open: str, middle: str, close: str }
+
+priv fn shapes() -> Vec<Shape> {
+    [
+        Shape { name: "parentheses", open: "(", middle: "0", close: ")" },
+        Shape { name: "arrays", open: "[", middle: "0", close: "]" },
+        Shape { name: "objects", open: "({a:", middle: "0", close: "})" },
+        Shape { name: "calls", open: "f(", middle: "0", close: ")" },
+        Shape { name: "members", open: "a[", middle: "0", close: "]" },
+        Shape { name: "unary", open: "- ", middle: "0", close: "" },
+        Shape { name: "exponents", open: "a**", middle: "0", close: "" },
+        Shape { name: "binary", open: "a+(", middle: "0", close: ")" },
+        Shape { name: "conditionals", open: "a?b:", middle: "0", close: "" },
+        Shape { name: "assignments", open: "a=", middle: "0", close: "" },
+        Shape { name: "new", open: "new ", middle: "a", close: "" },
+        Shape { name: "imports", open: "import(", middle: "0", close: ")" },
+        Shape { name: "templates", open: "`$${", middle: "0", close: "}`" },
+        Shape { name: "arrows", open: "a=>", middle: "0", close: "" },
+        Shape { name: "arrow parameters", open: "(a=", middle: "0", close: ")=>0" },
+        Shape { name: "async arrows", open: "async(a)=>", middle: "0", close: "" },
+        Shape { name: "functions", open: "(function(){", middle: "0", close: "})" },
+        Shape { name: "methods", open: "({a(){", middle: "0", close: "}})" },
+        Shape { name: "classes", open: "(class{a=", middle: "0", close: "})" },
+        Shape { name: "heritage", open: "(class extends ", middle: "a", close: "{})" },
+        Shape { name: "static blocks", open: "class a{static{", middle: "", close: "}}" },
+        Shape { name: "blocks", open: "{", middle: "", close: "}" },
+        Shape { name: "else chains", open: "if(a);else ", middle: ";", close: "" },
+        Shape { name: "loops", open: "for(;;)", middle: ";", close: "" },
+        Shape { name: "tries", open: "try{", middle: "", close: "}finally{}" },
+        Shape { name: "switches", open: "switch(0){default:", middle: "", close: "}" },
+        Shape { name: "array patterns", open: "[", middle: "a", close: "]=0" },
+        Shape { name: "bindings", open: "[", middle: "a", close: "]" },
+        Shape { name: "sums", open: "0+", middle: "0", close: "" },
+        Shape { name: "member chains", open: "", middle: "a", close: ".a" },
+        Shape { name: "call chains", open: "", middle: "a", close: "()" },
+    ]
+}
+
+priv fn source_of(shape: Shape, levels: u64) -> str {
+    let is_binding = shape.name == "bindings"
+    let out = if is_binding { "var " } else { "" }
+    for _ in 0..levels { out.push(shape.open) }
+    out.push(shape.middle)
+    for _ in 0..levels { out.push(shape.close) }
+    if is_binding { out.push("=0") }
+    move out
+}
+
+priv fn survive(name: str, levels: u64, max_depth: u32) -> u8 needs { std.sys.Stdio } {
+    for shape in shapes() {
+        if shape.name != name { continue }
+        let source = source_of(shape, levels)
+        match try javascript.parse(source, javascript.Options { goal: .Script, max_depth }) {
+            .Ok(tree) => return if tree.to_estree(source).is_empty() { 1 } else { 0 }
+            .Err(error) => {
+                std.sys.Stdio.eprintln(error.render(source))
+                return 1
+            }
+        }
+    }
+    1
+}
+
+priv fn child_survives(program: str, name: str, levels: u64, max_depth: u32) -> bool needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    std.sys.arg(mut command, name)
+    std.sys.arg(mut command, "$levels")
+    std.sys.arg(mut command, "$max_depth")
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(command)
+    ran.is_some()
+}
+
+priv fn deepest(program: str, name: str, max_depth: u32) -> u64 needs { std.sys.Process } {
+    let fits: u64 = 0
+    let fails = FIRST_GUESS
+    while fails < LARGEST_GUESS && child_survives(program, name, fails, max_depth) {
+        fits = fails
+        fails *= 2
+    }
+    if fails >= LARGEST_GUESS { return fits }
+    while fails - fits > 1 + fits / 100 {
+        let middle = fits + (fails - fits) / 2
+        if child_survives(program, name, middle, max_depth) { fits = middle } else { fails = middle }
+    }
+    fits
+}
+
+priv fn describe(program: str, shape: Shape) -> str needs { std.sys.Process } {
+    let defaults = javascript.Options {}
+    let free = deepest(program, shape.name, UNLIMITED)
+    let limited = deepest(program, shape.name, defaults.max_depth)
+    "${shape.name}\t$free levels fit the stack\t$limited levels allowed"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() == 3 { return survive(args[0], std.num.parse_u64(args[1])?, std.num.parse_u32(args[2])?) }
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: nesting PATH_OF_THIS_PROGRAM")
+        return 2
+    }
+    let program = args[0]
+    let measured = provide { std.tasks.PoolTasks } {
+        std.tasks.par_map_dynamic(shapes(), 1, { shape => describe(program, shape) })
+    }
+    for line in measured { tools.say(line)? }
+    0
+}

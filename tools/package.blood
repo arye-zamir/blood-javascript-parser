@@ -1,0 +1,6 @@
+Package {
+    name: "tools"
+    version: "0.1.0"
+    deps: [Dep { name: "javascript", caps: [] }]
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+}

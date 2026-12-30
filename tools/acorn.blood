@@ -1,0 +1,197 @@
+// Compares trees with the ones acorn builds. See docs/development.md.
+namespace tools.acorn
+
+const BATCH: u64 = 32
+const MAX_JSON_DEPTH: u64 = 4000
+
+@derive(Copy, Eq)
+priv enum Outcome { Same, BothRefused, OnlyAcornRefused, OnlyWeRefused, Different, Broken }
+
+priv struct Finding { outcome: Outcome, path: str, detail: str }
+
+priv struct Candidate { path: str, json: str }
+
+priv fn has_regex(value: std.json.Value) -> bool { value.get_view("regex").is_some() }
+
+priv fn differs(ours: std.json.Value, theirs: std.json.Value, path: str) -> Option<str> {
+    match (ours, theirs) {
+        (.Object { keys, values }, .Object { keys: other_keys, .. }) => {
+            for i in 0..other_keys.len() {
+                let key = other_keys[i]
+                if ours.get_view(key).is_none() { return .Some("$path.$key is missing") }
+            }
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if key == "value" && has_regex(ours) { continue }
+                let .Some(other) = theirs.get_view(key) else { return .Some("$path.$key is extra") }
+                let found = differs(values[i], other, "$path.$key")
+                if found.is_some() { return found }
+            }
+            .None
+        }
+        (.List { items }, .List { items: others }) => {
+            if items.len() != others.len() { return .Some("$path has ${items.len()} items, acorn ${others.len()}") }
+            for i in 0..items.len() {
+                let found = differs(items[i], others[i], "$path[$i]")
+                if found.is_some() { return found }
+            }
+            .None
+        }
+        _ => {
+            let mine = ours.encode()
+            let other = theirs.encode()
+            if mine == other { .None } else { .Some("$path is $mine, acorn $other") }
+        }
+    }
+}
+
+priv fn acorn_json(program: str, paths: [str], goal: javascript.Goal) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    std.sys.arg(mut command, "--ecma2026")
+    std.sys.arg(mut command, "--compact")
+    if goal == .Module { std.sys.arg(mut command, "--module") }
+    for path in paths { std.sys.arg(mut command, path) }
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(command)
+    if ran is .Some(output) { .Some(output.stdout.clone()) } else { .None }
+}
+
+priv fn goals_of(source: str, path: str) -> Vec<javascript.Goal> {
+    let is_module = path.ends_with(".mjs") || tools.read_meta(source).flags.contains("module")
+    if is_module { [.Module] } else { [.Script, .Module] }
+}
+
+priv fn read_json(json: str) -> Option<std.json.Value> {
+    let visible_surrogates = json.replace("\\ud", "\\\\ud")
+    try std.json.decode_value_bytes(visible_surrogates, MAX_JSON_DEPTH)
+}
+
+priv fn compare_one(candidate: Candidate, theirs: Option<str>) -> Finding {
+    let path = candidate.path.clone()
+    let .Some(json) = theirs else { return Finding { outcome: .OnlyAcornRefused, path, detail: "" } }
+    let left = read_json(candidate.json)
+    let right = read_json(json)
+    if left is .Some(mine) && right is .Some(other) {
+        if differs(mine, other, "") is .Some(detail) { return Finding { outcome: .Different, path, detail } }
+        return Finding { outcome: .Same, path, detail: "" }
+    }
+    Finding { outcome: .Broken, path, detail: "invalid JSON" }
+}
+
+priv fn is_same_batch(candidates: [Candidate], theirs: str) -> bool {
+    let .Some(joined) = read_json(theirs) else { return false }
+    let .Some(others) = joined.get_view("body") else { return false }
+    let from: u64 = 0
+    for candidate in candidates {
+        let .Some(mine) = read_json(candidate.json) else { return false }
+        let .Some(body) = mine.get_view("body") else { return false }
+        if from + body.len() > others.len() { return false }
+        for i in 0..body.len() {
+            let .Some(ours) = body.at_view(i) else { return false }
+            let .Some(other) = others.at_view(from + i) else { return false }
+            if differs(ours, other, "").is_some() { return false }
+        }
+        from += body.len()
+    }
+    from == others.len()
+}
+
+priv fn compare_batch(
+    program: str, goal: javascript.Goal, candidates: [Candidate], mut findings: Vec<Finding>,
+) needs { std.sys.Process } {
+    if candidates.is_empty() { return }
+    let paths: Vec<str> = []
+    for candidate in candidates { paths.push(candidate.path.clone()) }
+    let theirs = acorn_json(program, paths, goal)
+    if candidates.len() == 1 {
+        findings.push(compare_one(candidates[0], theirs))
+        return
+    }
+    if theirs is .Some(json) && is_same_batch(candidates, json) {
+        for candidate in candidates {
+            findings.push(Finding { outcome: .Same, path: candidate.path.clone(), detail: "" })
+        }
+        return
+    }
+    let half = candidates.len() / 2
+    compare_batch(program, goal, candidates[0..half], mut findings)
+    compare_batch(program, goal, candidates[half..candidates.len()], mut findings)
+}
+
+priv fn confirm_refusal(program: str, path: str, goals: [javascript.Goal], detail: str) -> Finding needs { std.sys.Process } {
+    for goal in goals {
+        if acorn_json(program, [path.clone()], goal).is_some() {
+            return Finding { outcome: .OnlyWeRefused, path: path.clone(), detail: detail.clone() }
+        }
+    }
+    Finding { outcome: .BothRefused, path: path.clone(), detail: "" }
+}
+
+priv fn compare_files(program: str, paths: [str]) -> Vec<Finding> needs { std.sys.Fs, std.sys.Process } {
+    let findings: Vec<Finding> = []
+    let scripts: Vec<Candidate> = []
+    let modules: Vec<Candidate> = []
+    for path in paths {
+        let text: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(source) = text else {
+            findings.push(Finding { outcome: .Broken, path: path.clone(), detail: "unreadable" })
+            continue
+        }
+        let goals = goals_of(source, path)
+        let refusal = ""
+        let is_accepted = for goal in goals {
+            match try javascript.parse(source, javascript.Options { goal }) {
+                .Err(error) => { refusal = error.render(source) }
+                .Ok(tree) => {
+                    let candidate = Candidate { path: path.clone(), json: tree.to_estree(source) }
+                    if goal == .Module { modules.push(candidate) } else { scripts.push(candidate) }
+                    break true
+                }
+            }
+        } else { false }
+        if !is_accepted { findings.push(confirm_refusal(program, path, goals, refusal)) }
+    }
+    compare_batch(program, .Script, scripts, mut findings)
+    compare_batch(program, .Module, modules, mut findings)
+    move findings
+}
+
+priv fn label(outcome: Outcome) -> str {
+    match outcome {
+        .Same => "same"
+        .BothRefused => "both refused"
+        .OnlyAcornRefused => "only acorn refused"
+        .OnlyWeRefused => "only we refused"
+        .Different => "different"
+        .Broken => "broken"
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: acorn ACORN_PROGRAM DIRECTORY")
+        return 2
+    }
+    let program = args[0]
+    let files = tools.script_files(args[1])?
+    let starts: Vec<u64> = []
+    for start in 0..files.len() { if start % BATCH == 0 { starts.push(start) } }
+    let batches = provide { std.tasks.PoolTasks } {
+        std.tasks.par_map_dynamic(starts, 1) { start =>
+            compare_files(program, files[start..std.num.min(start + BATCH, files.len())])
+        }
+    }
+    let outcomes: [Outcome; 6] = [.Same, .BothRefused, .OnlyAcornRefused, .OnlyWeRefused, .Different, .Broken]
+    let is_clean = true
+    let counts: [u64; 6] = [0; 6]
+    for findings in batches {
+        for finding in findings {
+            for i in 0..outcomes.len() { if outcomes[i] == finding.outcome { counts[i] += 1 } }
+            if finding.outcome is .Same | .BothRefused { continue }
+            if finding.outcome != .OnlyAcornRefused { is_clean = false }
+            tools.say("${label(finding.outcome)}\t${finding.path}\t${finding.detail}")?
+        }
+    }
+    for i in 0..outcomes.len() { tools.say("${counts[i]} ${label(outcomes[i])}")? }
+    if is_clean { 0 } else { 1 }
+}

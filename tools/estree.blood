@@ -1,0 +1,34 @@
+// Prints the ESTree JSON of a file, or the reason it is refused. See docs/usage.md.
+namespace tools.estree
+
+const SCRIPT_FLAG: str = "--script"
+const COMMONJS_FLAG: str = "--commonjs"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let goal: javascript.Goal = .Module
+    let path = ""
+    for arg in std.os.args() {
+        if arg == SCRIPT_FLAG {
+            goal = .Script
+        } else if arg == COMMONJS_FLAG {
+            goal = .CommonJs
+        } else {
+            path = arg.clone()
+        }
+    }
+    if path.is_empty() {
+        std.sys.Stdio.eprintln("usage: estree [$SCRIPT_FLAG | $COMMONJS_FLAG] FILE")
+        return 2
+    }
+    let source = std.sys.Fs.read_text(path)?
+    match try javascript.parse(source, javascript.Options { goal }) {
+        .Ok(tree) => {
+            tools.say(tree.to_estree(source))?
+            0
+        }
+        .Err(error) => {
+            std.sys.Stdio.eprintln("$path:${error.render(source)}")
+            1
+        }
+    }
+}
