@@ -3,7 +3,7 @@
 Parses JavaScript in [Blood](https://github.com/anomalyco/blood). It covers ECMAScript 2026, Annex B and decorators, reports early errors, and writes ESTree JSON.
 
 ```sh
-blood pkg add github:arye-zamir/blood_parser@v0.1.0 --path javascript
+blood pkg add github:arye-zamir/blood-javascript-parser@v0.1.0 --path javascript
 ```
 
 This prints every module a file imports ([tools/imports.blood](tools/imports.blood)):
