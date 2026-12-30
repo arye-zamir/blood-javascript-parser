@@ -1,0 +1,358 @@
+// Functions, arrows, methods and classes. See docs/design.md.
+namespace javascript
+
+priv const USE_STRICT: [u8; 10] = b"use strict"
+
+@derive(Copy, Eq)
+@repr(u8)
+priv enum Form { Declaration, DefaultDeclaration, Expression }
+
+@derive(Copy)
+priv struct Frame { context: Context, suspensions: Suspensions, first_label: u64 }
+
+priv fn enter_function(mut p: Parser, context: Context) -> Frame {
+    let frame = Frame { context: p.context, suspensions: p.suspensions, first_label: p.first_label }
+    p.context = context
+    p.suspensions = no_suspensions()
+    p.first_label = p.labels.len()
+    enter_scope(mut p, if context.in_static_block { .StaticBlock } else { .Function })
+    frame
+}
+
+priv fn exit_function(mut p: Parser, frame: Frame) {
+    exit_scope(mut p)
+    p.context = frame.context
+    p.suspensions = frame.suspensions
+    p.first_label = frame.first_label
+}
+
+priv fn function_context(p: Parser, is_async: bool, is_generator: bool) -> Context {
+    Context {
+        strict: p.context.strict, in_function: true, in_async: is_async, in_generator: is_generator, allow_new_target: true,
+    }
+}
+
+priv fn method_context(p: Parser, is_async: bool, is_generator: bool, allow_super_call: bool) -> Context {
+    Context { allow_super: true, allow_super_call, ..function_context(p, is_async, is_generator) }
+}
+
+priv fn parse_function_expression(mut p: Parser, start: u32, is_async: bool) -> Id fails { SyntaxError } {
+    let is_generator = eat(mut p, .Star)?
+    let frame = enter_function(mut p, function_context(p, is_async, is_generator))
+    let name = if token(p) == .ParenLeft { none() } else { some(parse_identifier(mut p)?) }
+    let shape = parse_function_rest(mut p, name, false)?
+    exit_function(mut p, frame)
+    push(mut p, start, .FunctionExpression(shape))
+}
+
+priv fn parse_function_declaration(mut p: Parser, start: u32, is_async: bool, form: Form) -> Id fails { SyntaxError } {
+    let is_generator = eat(mut p, .Star)?
+    let name = none()
+    if form == .Declaration || token(p) != .ParenLeft {
+        let id = parse_identifier(mut p)?
+        declare_pattern(mut p, id, function_binding(p, !is_async && !is_generator))?
+        name = some(id)
+    }
+    let frame = enter_function(mut p, function_context(p, is_async, is_generator))
+    let shape = parse_function_rest(mut p, name, false)?
+    exit_function(mut p, frame)
+    push(mut p, start, .FunctionDeclaration(shape))
+}
+
+priv fn parse_method(mut p: Parser, context: Context) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let frame = enter_function(mut p, context)
+    let shape = parse_function_rest(mut p, none(), true)?
+    exit_function(mut p, frame)
+    push(mut p, start, .FunctionExpression(shape))
+}
+
+priv fn parse_function_rest(mut p: Parser, name: OptionalId, unique_params: bool) -> Function fails { SyntaxError } {
+    let params = parse_params(mut p)?
+    let body = parse_function_body(mut p, params, name, unique_params)?
+    Function { name, params, body, is_async: p.context.in_async, is_generator: p.context.in_generator }
+}
+
+priv fn parse_params(mut p: Parser) -> List fails { SyntaxError } {
+    let base = list_base(p)
+    expect(mut p, .ParenLeft)?
+    while token(p) != .ParenRight {
+        if token(p) == .Ellipsis {
+            let rest = parse_binding_rest(mut p)?
+            p.pending.push(rest)
+            if token(p) == .Comma { fail error_at(.RestNotLast, p.lexeme.start) }
+            if token(p) != .ParenRight { fail unexpected(p) }
+            break
+        }
+        let param = parse_binding_element(mut p)?
+        p.pending.push(param)
+        if token(p) != .ParenRight { expect(mut p, .Comma)? }
+    }
+    next(mut p)?
+    refuse_suspensions(p)?
+    close_list(mut p, base)
+}
+
+priv fn parse_function_body(mut p: Parser, params: List, name: OptionalId, unique_params: bool) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    expect(mut p, .BraceLeft)?
+    let is_simple = has_simple_params(p, params)
+    adopt_directives(mut p, is_simple)?
+    declare_params(mut p, params, unique_params || !is_simple || p.context.strict)?
+    if name.get() is .Some(id) { check_strict_name(p, id)? }
+    let body = parse_statements(mut p, .BraceRight, true)?
+    next(mut p)?
+    push(mut p, start, .BlockStatement(body))
+}
+
+priv fn has_simple_params(p: Parser, params: List) -> bool {
+    for i in 0..list_len(p, params) {
+        if !(data(p, item(p, params, i)) is .Identifier(_)) { return false }
+    }
+    true
+}
+
+priv fn declare_params(mut p: Parser, params: List, is_unique: bool) fails { SyntaxError } {
+    let kind = if is_unique { UNIQUE_PARAMETER } else { PARAMETER }
+    for i in 0..list_len(p, params) { declare_pattern(mut p, item(p, params, i), kind)? }
+}
+
+priv fn check_strict_name(p: Parser, id: Id) fails { SyntaxError } {
+    if data(p, id) is .Identifier(name) {
+        if p.context.strict && is_strict_unbindable(name) { fail error_at(.StrictBinding, start_of(p, id)) }
+    }
+}
+
+priv fn adopt_directives(mut p: Parser, is_simple: bool) fails { SyntaxError } {
+    if token(p) != .String { return }
+    let at = p.lexeme.start
+    let here = mark(p)
+    let is_strict = has_strict_directive(mut p)
+    rewind(mut p, here)
+    if !is_strict { return }
+    if !is_simple { fail error_at(.StrictDirective, at) }
+    p.context.strict = true
+}
+
+priv fn has_strict_directive(mut p: Parser) -> bool {
+    while token(p) == .String {
+        let is_use_strict = p.src[p.lexeme.start + 1..p.lexeme.end - 1] == USE_STRICT
+        if (try next(mut p)) is .Err(_) { return false }
+        if !ends_directive(p) { return false }
+        if is_use_strict { return true }
+        if token(p) == .Semicolon && (try next(mut p)) is .Err(_) { return false }
+    }
+    false
+}
+
+priv fn ends_directive(p: Parser) -> bool {
+    let t = token(p)
+    if t is .Semicolon | .BraceRight | .End { return true }
+    let continues = infix(t).is_some() || assignment_operator(t).is_some() || t is .ParenLeft | .BracketLeft |
+        .TemplateFull | .TemplateHead | .Comma | .Dot | .QuestionDot | .Question | .StarStar | .Arrow
+    p.lexeme.newline && !continues
+}
+
+priv fn parse_arrow(mut p: Parser, start: u32, base: u64, is_async: bool, allow_in: bool) -> Id fails { SyntaxError } {
+    let context = Context {
+        in_function: true, in_async: is_async, in_generator: false, in_static_block: false, ..p.context,
+    }
+    let params = close_list(mut p, base)
+    let frame = enter_function(mut p, context)
+    for i in 0..list_len(p, params) { to_pattern(mut p, item(p, params, i), true)? }
+    next(mut p)?
+    let is_expression = token(p) != .BraceLeft
+    let body = if is_expression {
+        declare_params(mut p, params, true)?
+        parse_assign(mut p, allow_in)?
+    } else {
+        parse_function_body(mut p, params, none(), true)?
+    }
+    exit_function(mut p, frame)
+    push(mut p, start, .ArrowFunctionExpression { params, body, is_async, is_expression })
+}
+
+priv fn parse_decorators(mut p: Parser) -> List fails { SyntaxError } {
+    let base = list_base(p)
+    while token(p) == .At {
+        let start = p.lexeme.start
+        next(mut p)?
+        let expression = parse_decorator_expression(mut p)?
+        let decorator = push(mut p, start, .Decorator(expression))
+        p.pending.push(decorator)
+    }
+    close_list(mut p, base)
+}
+
+priv fn parse_decorator_expression(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    if token(p) == .ParenLeft {
+        next(mut p)?
+        let inner = parse_expression(mut p, true)?
+        expect(mut p, .ParenRight)?
+        return inner
+    }
+    let id = parse_identifier(mut p)?
+    while eat(mut p, .Dot)? { id = parse_member(mut p, start, id, false)? }
+    if token(p) != .ParenLeft { return id }
+    let arguments = parse_arguments(mut p)?
+    push(mut p, start, .CallExpression { callee: id, arguments, optional: false })
+}
+
+priv fn parse_class(mut p: Parser, start: u32, decorators: List, form: Form) -> Id fails { SyntaxError } {
+    let was_strict = p.context.strict
+    p.context.strict = true
+    expect(mut p, .Class)?
+    let name = none()
+    if token(p) == .Name || form == .Declaration {
+        let id = parse_identifier(mut p)?
+        if form == .Expression { check_strict_name(p, id)? } else { declare_pattern(mut p, id, LEXICAL)? }
+        name = some(id)
+    }
+    let super_class = none()
+    if eat(mut p, .Extends)? {
+        p.arrow_at = NOWHERE
+        descend(mut p)?
+        super_class = some(parse_left_hand_side(mut p)?)
+        ascend(mut p)
+    }
+    let body = parse_class_body(mut p, super_class.get().is_some())?
+    p.context.strict = was_strict
+    let class = Class { name, super_class, body, decorators }
+    push(mut p, start, if form == .Expression { .ClassExpression(class) } else { .ClassDeclaration(class) })
+}
+
+priv fn parse_class_body(mut p: Parser, is_derived: bool) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let base = list_base(p)
+    let has_constructor = false
+    expect(mut p, .BraceLeft)?
+    let first_use = enter_class(mut p)
+    let first_name = p.private_names.records.len()
+    while token(p) != .BraceRight {
+        if eat(mut p, .Semicolon)? { continue }
+        let member = parse_class_member(mut p, is_derived)?
+        if data(p, member) is .MethodDefinition { kind: .Constructor, .. } {
+            if has_constructor { fail error_at(.DuplicateConstructor, start_of(p, member)) }
+            has_constructor = true
+        }
+        p.pending.push(member)
+    }
+    exit_class(mut p, first_use, first_name)?
+    next(mut p)?
+    let list = close_list(mut p, base)
+    push(mut p, start, .ClassBody(list))
+}
+
+@inline
+priv fn starts_member_name(t: Token) -> bool { starts_key(t) || t == .PrivateName }
+
+@derive(Copy)
+priv struct Modifiers {
+    is_static: bool = false
+    is_async: bool = false
+    is_generator: bool = false
+    is_accessor: bool = false
+    kind: MethodKind = .Method
+}
+
+priv fn parse_class_member(mut p: Parser, is_derived: bool) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let decorators = parse_decorators(mut p)?
+    let modifiers = Modifiers {}
+    if at_word(p, .Static) {
+        let ahead = peek(mut p)?
+        if ahead.token == .BraceLeft {
+            if list_len(p, decorators) > 0 { fail error_at(.InvalidDecorator, start) }
+            return parse_static_block(mut p)?
+        }
+        modifiers.is_static = starts_member_name(ahead.token) || ahead.token == .Star
+        if modifiers.is_static { next(mut p)? }
+    }
+    parse_member_modifiers(mut p, mut modifiers)?
+    let key = parse_member_key(mut p, modifiers)?
+    let is_plain = !modifiers.is_async && !modifiers.is_generator && modifiers.kind == .Method
+    if modifiers.is_accessor || is_plain && token(p) != .ParenLeft {
+        return parse_field(mut p, start, key, decorators, modifiers)?
+    }
+    if modifiers.is_static && key_is(p, key, .Prototype) { fail error_at(.InvalidPrototype, start_of(p, key.id)) }
+    let is_constructor = !modifiers.is_static && key_is(p, key, .Constructor)
+    if is_constructor && !is_plain { fail error_at(.InvalidConstructor, start_of(p, key.id)) }
+    if is_constructor && list_len(p, decorators) > 0 { fail error_at(.InvalidDecorator, start) }
+    let context = method_context(p, modifiers.is_async, modifiers.is_generator, is_constructor && is_derived)
+    let value = parse_method(mut p, context)?
+    match modifiers.kind {
+        .Get => check_accessor(p, value, .Get)?
+        .Set => check_accessor(p, value, .Set)?
+        _ => {}
+    }
+    push(mut p, start, .MethodDefinition {
+        key: key.id, value, decorators, kind: if is_constructor { .Constructor } else { modifiers.kind },
+        computed: key.computed, is_static: modifiers.is_static,
+    })
+}
+
+priv fn parse_member_modifiers(mut p: Parser, mut modifiers: Modifiers) fails { SyntaxError } {
+    if at_word(p, .Async) || at_word(p, .Accessor) {
+        let ahead = peek(mut p)?
+        let applies = !ahead.newline && (starts_member_name(ahead.token) || ahead.token == .Star && at_word(p, .Async))
+        modifiers.is_async = applies && at_word(p, .Async)
+        modifiers.is_accessor = applies && at_word(p, .Accessor)
+        if applies { next(mut p)? }
+        modifiers.is_generator = modifiers.is_async && eat(mut p, .Star)?
+        return
+    }
+    if eat(mut p, .Star)? {
+        modifiers.is_generator = true
+        return
+    }
+    if at_word(p, .Get) || at_word(p, .Set) {
+        let kind = if at_word(p, .Get) { MethodKind.Get } else { MethodKind.Set }
+        let ahead = peek(mut p)?
+        if starts_member_name(ahead.token) {
+            modifiers.kind = kind
+            next(mut p)?
+        }
+    }
+}
+
+priv fn parse_member_key(mut p: Parser, modifiers: Modifiers) -> Key fails { SyntaxError } {
+    if token(p) != .PrivateName { return parse_property_key(mut p)? }
+    let start = p.lexeme.start
+    let name = p.lexeme.name
+    if name == word(.Constructor) { fail error_at(.InvalidConstructor, start) }
+    declare_private(mut p, name, private_kind(modifiers.kind, modifiers.is_static), start)?
+    let id = parse_atom(mut p, .PrivateIdentifier(name))?
+    Key { id, computed: false }
+}
+
+priv fn parse_field(mut p: Parser, start: u32, key: Key, decorators: List, modifiers: Modifiers) -> Id fails { SyntaxError } {
+    if key_is(p, key, .Constructor) { fail error_at(.InvalidConstructor, start_of(p, key.id)) }
+    if modifiers.is_static && key_is(p, key, .Prototype) { fail error_at(.InvalidPrototype, start_of(p, key.id)) }
+    let value = none()
+    if eat(mut p, .Assign)? {
+        let context = p.context
+        let suspensions = p.suspensions
+        p.context = Context { strict: true, forbids_arguments: true, allow_super: true, allow_new_target: true }
+        value = some(parse_assign(mut p, true)?)
+        p.context = context
+        p.suspensions = suspensions
+    }
+    semicolon(mut p)?
+    let field = Field { key: key.id, value, decorators, computed: key.computed, is_static: modifiers.is_static }
+    push(mut p, start, if modifiers.is_accessor { .AccessorProperty(field) } else { .PropertyDefinition(field) })
+}
+
+priv fn parse_static_block(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    next(mut p)?
+    let context = Context {
+        strict: true, in_static_block: true, forbids_arguments: true, allow_super: true, allow_new_target: true,
+    }
+    let frame = enter_function(mut p, context)
+    next(mut p)?
+    let body = parse_statements(mut p, .BraceRight, false)?
+    exit_function(mut p, frame)
+    next(mut p)?
+    push(mut p, start, .StaticBlock(body))
+}

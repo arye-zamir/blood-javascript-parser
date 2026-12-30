@@ -1,0 +1,633 @@
+// The lexical grammar. See docs/design.md.
+namespace javascript
+
+priv const EXACT_INTEGER_DIGITS: u64 = 15
+priv const TOP_BIT: u64 = 9223372036854775808
+priv const LARGEST_EXPONENT: u64 = 1100
+priv const LARGEST_OCTAL_ESCAPE: u32 = 255
+
+@inline
+priv fn byte_at(src: [u8], at: u64) -> u8 { if at < src.len() { src[at] } else { 0 } }
+
+@inline
+priv fn finish(mut p: Parser, token: Token, end: u64) {
+    p.lexeme.token = token
+    p.lexeme.end = end.to_u32()
+}
+
+@inline
+priv fn next(mut p: Parser) fails { SyntaxError } {
+    p.previous_end = p.lexeme.end
+    scan(mut p, p.lexeme.end.to_u64())?
+}
+
+priv fn scan(mut p: Parser, from: u64) fails { SyntaxError } {
+    p.lexeme.newline = false
+    p.lexeme.escaped = false
+    p.lexeme.octal = false
+    p.lexeme.invalid = false
+    let at = skip_trivia(mut p, from)?
+    p.lexeme.start = at.to_u32()
+    if at >= p.src.len() {
+        finish(mut p, .End, at)
+        return
+    }
+    let c = p.src[at]
+    if is_ascii_start(c) {
+        scan_name(mut p, at)?
+        return
+    }
+    if is_digit(c) {
+        scan_number(mut p, at)?
+        return
+    }
+    match c {
+        '(' => finish(mut p, .ParenLeft, at + 1)
+        ')' => finish(mut p, .ParenRight, at + 1)
+        ',' => finish(mut p, .Comma, at + 1)
+        ';' => finish(mut p, .Semicolon, at + 1)
+        '{' => finish(mut p, .BraceLeft, at + 1)
+        '}' => finish(mut p, .BraceRight, at + 1)
+        '[' => finish(mut p, .BracketLeft, at + 1)
+        ']' => finish(mut p, .BracketRight, at + 1)
+        ':' => finish(mut p, .Colon, at + 1)
+        '~' => finish(mut p, .BitNot, at + 1)
+        '@' => finish(mut p, .At, at + 1)
+        '"' | '\'' => scan_string(mut p, at)?
+        '`' => scan_template(mut p, at, .TemplateFull, .TemplateHead)?
+        '.' => scan_dot(mut p, at)?
+        '=' => scan_equals(mut p, at)
+        '!' => scan_bang(mut p, at)
+        '+' => scan_repeated(mut p, at, .Plus, .PlusPlus, .AddAssign)
+        '-' => scan_repeated(mut p, at, .Minus, .MinusMinus, .SubtractAssign)
+        '&' => scan_doubled(mut p, at, .BitAnd, .And, .BitAndAssign, .AndAssign)
+        '|' => scan_doubled(mut p, at, .BitOr, .Or, .BitOrAssign, .OrAssign)
+        '*' => scan_doubled(mut p, at, .Star, .StarStar, .MultiplyAssign, .ExponentAssign)
+        '<' => scan_doubled(mut p, at, .Less, .ShiftLeft, .LessEqual, .ShiftLeftAssign)
+        '>' => scan_greater(mut p, at)
+        '/' => scan_assignable(mut p, at, .Slash, .DivideAssign)
+        '%' => scan_assignable(mut p, at, .Percent, .RemainderAssign)
+        '^' => scan_assignable(mut p, at, .BitXor, .BitXorAssign)
+        '?' => scan_question(mut p, at)
+        '#' => scan_private_name(mut p, at)?
+        _ => scan_wide_name(mut p, at, .Name)?
+    }
+}
+
+priv fn skip_trivia(mut p: Parser, from: u64) -> u64 fails { SyntaxError } {
+    let at = from
+    while at < p.src.len() {
+        let c = p.src[at]
+        if c == ' ' || c == '\t' {
+            at += 1
+        } else if c == '\n' || c == '\r' {
+            p.lexeme.newline = true
+            at += 1
+        } else if c == '/' {
+            let follower = byte_at(p.src, at + 1)
+            if follower == '/' {
+                at = skip_line_comment(mut p, at, .Line)
+            } else if follower == '*' {
+                at = skip_block_comment(mut p, at)?
+            } else {
+                return at
+            }
+        } else if c == '<' && opens_html_comment(p, at) {
+            at = skip_line_comment(mut p, at, .HtmlOpen)
+        } else if c == '-' && closes_html_comment(p, at) {
+            at = skip_line_comment(mut p, at, .HtmlClose)
+        } else if c == 0x0B || c == 0x0C {
+            at += 1
+        } else if c < 0x80 {
+            return at
+        } else if c == 0xE2 && is_separator(p.src, at) {
+            p.lexeme.newline = true
+            at += 3
+        } else {
+            let width = wide_space_at(p.src, at)
+            if width == 0 { return at }
+            at += width
+        }
+    }
+    at
+}
+
+priv fn opens_html_comment(p: Parser, at: u64) -> bool {
+    p.goal != .Module && byte_at(p.src, at + 1) == '!' && byte_at(p.src, at + 2) == '-' && byte_at(p.src, at + 3) == '-'
+}
+
+priv fn closes_html_comment(p: Parser, at: u64) -> bool {
+    let starts_line = p.lexeme.newline || p.previous_end == 0 && p.lexeme.end == 0
+    p.goal != .Module && starts_line && byte_at(p.src, at + 1) == '-' && byte_at(p.src, at + 2) == '>'
+}
+
+priv fn skip_line_comment(mut p: Parser, from: u64, kind: CommentKind) -> u64 {
+    let at = from
+    while at < p.src.len() && line_break_at(p.src, at) == 0 { at += 1 }
+    p.tree.comments.push(Comment { start: from.to_u32(), end: at.to_u32(), kind })
+    at
+}
+
+priv fn skip_block_comment(mut p: Parser, from: u64) -> u64 fails { SyntaxError } {
+    let at = from + 2
+    while at < p.src.len() {
+        if p.src[at] == '*' && byte_at(p.src, at + 1) == '/' {
+            p.tree.comments.push(Comment { start: from.to_u32(), end: (at + 2).to_u32(), kind: .Block })
+            return at + 2
+        }
+        if line_break_at(p.src, at) > 0 { p.lexeme.newline = true }
+        at += 1
+    }
+    fail error_at(.UnterminatedComment, from.to_u32())
+}
+
+priv fn scan_name(mut p: Parser, from: u64) fails { SyntaxError } {
+    let at = ascii_name_end(p.src, from + 1)
+    if continues_wide(p.src, at) {
+        scan_wide_name(mut p, from, .Name)?
+        return
+    }
+    let name = intern_range(mut p.tree.names, p.src, from, at)
+    p.lexeme.name = name
+    finish(mut p, if is_keyword(name) { KEYWORDS[name.raw] } else { .Name }, at)
+}
+
+priv fn scan_private_name(mut p: Parser, from: u64) fails { SyntaxError } {
+    let at = ascii_name_end(p.src, from + 1)
+    if at == from + 1 || is_digit(p.src[from + 1]) || continues_wide(p.src, at) {
+        scan_wide_name(mut p, from + 1, .PrivateName)?
+        return
+    }
+    p.lexeme.name = intern_range(mut p.tree.names, p.src, from + 1, at)
+    finish(mut p, .PrivateName, at)
+}
+
+@inline
+priv fn ascii_name_end(src: [u8], from: u64) -> u64 {
+    let at = from
+    while at < src.len() && is_ascii_part(src[at]) { at += 1 }
+    at
+}
+
+@inline
+priv fn continues_wide(src: [u8], at: u64) -> bool { at < src.len() && (src[at] == '\\' || src[at] >= 0x80) }
+
+@inline
+priv fn intern_range(mut names: Names, src: [u8], from: u64, to: u64) -> Name { names.intern(src[from..to]) }
+
+priv fn scan_wide_name(mut p: Parser, from: u64, token: Token) fails { SyntaxError } {
+    let at = from
+    p.scratch.clear()
+    while at < p.src.len() {
+        let is_escape = p.src[at] == '\\'
+        let decoded = if is_escape { name_escape(p.src, at)? } else { decode(p.src, at) }
+        let is_valid = if at == from { is_start_point(decoded.point) } else { is_part_point(decoded.point) }
+        if !is_valid {
+            if is_escape { fail error_at(.InvalidEscape, at.to_u32()) }
+            break
+        }
+        p.lexeme.escaped = p.lexeme.escaped || is_escape
+        push_encoded(mut p.scratch, decoded.point)
+        at += decoded.width
+    }
+    if at == from { fail error_at(.UnexpectedCharacter, from.to_u32()) }
+    name_scratch(mut p)
+    let name = p.lexeme.name
+    let is_plain_keyword = token == .Name && is_keyword(name) && !p.lexeme.escaped
+    finish(mut p, if is_plain_keyword { KEYWORDS[name.raw] } else { token }, at)
+}
+
+priv fn name_scratch(mut p: Parser) { p.lexeme.name = intern_buffer(mut p.tree.names, p.scratch) }
+
+priv fn intern_buffer(mut names: Names, buffer: std.bytes.Bytes) -> Name { names.intern(buffer) }
+
+priv fn push_range(mut out: std.bytes.Bytes, src: [u8], from: u64, to: u64) { out.push_bytes(src[from..to]) }
+
+priv fn name_escape(src: [u8], at: u64) -> Decoded fails { SyntaxError } {
+    if byte_at(src, at + 1) != 'u' { fail error_at(.InvalidEscape, at.to_u32()) }
+    let .Some(decoded) = unicode_escape(src, at + 2) else { fail error_at(.InvalidEscape, at.to_u32()) }
+    Decoded { point: decoded.point, width: decoded.width + 2 }
+}
+
+priv fn unicode_escape(src: [u8], at: u64) -> Option<Decoded> {
+    if byte_at(src, at) != '{' { return hex_digits(src, at, 4) }
+    let end = at + 1
+    let point: u32 = 0
+    while hex_value(byte_at(src, end)) is .Some(digit) {
+        point = point * 16 + digit
+        if point >= CODE_POINT_END { return .None }
+        end += 1
+    }
+    if end == at + 1 || byte_at(src, end) != '}' { return .None }
+    .Some(Decoded { point, width: end + 1 - at })
+}
+
+priv fn hex_digits(src: [u8], at: u64, count: u64) -> Option<Decoded> {
+    let point: u32 = 0
+    for i in 0..count {
+        let .Some(digit) = hex_value(byte_at(src, at + i)) else { return .None }
+        point = point * 16 + digit
+    }
+    .Some(Decoded { point, width: count })
+}
+
+priv fn scan_string(mut p: Parser, from: u64) fails { SyntaxError } {
+    let quote = p.src[from]
+    let at = from + 1
+    while at < p.src.len() {
+        let c = p.src[at]
+        if c == quote {
+            p.lexeme.name = intern_range(mut p.tree.names, p.src, from + 1, at)
+            finish(mut p, .String, at + 1)
+            return
+        }
+        if c == '\\' { break }
+        if c == '\n' || c == '\r' { fail error_at(.UnterminatedString, from.to_u32()) }
+        at += 1
+    }
+    p.scratch.clear()
+    push_range(mut p.scratch, p.src, from + 1, at)
+    while at < p.src.len() {
+        let c = p.src[at]
+        if c == quote {
+            name_scratch(mut p)
+            finish(mut p, .String, at + 1)
+            return
+        }
+        if c == '\n' || c == '\r' { break }
+        if c == '\\' {
+            at = scan_escape(mut p, at + 1, false)?
+        } else {
+            p.scratch.push_byte(c)
+            at += 1
+        }
+    }
+    fail error_at(.UnterminatedString, from.to_u32())
+}
+
+priv fn scan_escape(mut p: Parser, at: u64, in_template: bool) -> u64 fails { SyntaxError } {
+    if at >= p.src.len() { return at }
+    let c = p.src[at]
+    let line_break = line_break_at(p.src, at)
+    if line_break > 0 { return at + line_break }
+    match c {
+        'n' => p.scratch.push_byte('\n')
+        't' => p.scratch.push_byte('\t')
+        'r' => p.scratch.push_byte('\r')
+        'b' => p.scratch.push_byte(0x08)
+        'v' => p.scratch.push_byte(0x0B)
+        'f' => p.scratch.push_byte(0x0C)
+        'x' => return push_escape(mut p, at, hex_digits(p.src, at + 1, 2), in_template)?
+        'u' => return push_escape(mut p, at, unicode_escape(p.src, at + 1), in_template)?
+        digit if is_digit(digit) => return scan_digit_escape(mut p, at, in_template)
+        _ => {
+            let end = at + decode(p.src, at).width
+            push_range(mut p.scratch, p.src, at, end)
+            return end
+        }
+    }
+    at + 1
+}
+
+priv fn push_escape(mut p: Parser, at: u64, decoded: Option<Decoded>, in_template: bool) -> u64 fails { SyntaxError } {
+    if decoded is .Some(escape) {
+        push_point(mut p.scratch, escape.point)
+        return at + 1 + escape.width
+    }
+    if !in_template { fail error_at(.InvalidEscape, (at - 1).to_u32()) }
+    p.lexeme.invalid = true
+    at + 1
+}
+
+priv fn scan_digit_escape(mut p: Parser, at: u64, in_template: bool) -> u64 {
+    let first = p.src[at]
+    if first == '0' && !is_digit(byte_at(p.src, at + 1)) {
+        p.scratch.push_byte(0)
+        return at + 1
+    }
+    if in_template {
+        p.lexeme.invalid = true
+        return at + 1
+    }
+    p.lexeme.octal = true
+    if !is_octal(first) {
+        p.scratch.push_byte(first)
+        return at + 1
+    }
+    let end = at
+    let point: u32 = 0
+    while end < at + 3 && is_octal(byte_at(p.src, end)) {
+        let longer = point * 8 + (p.src[end] - '0').to_u32()
+        if longer > LARGEST_OCTAL_ESCAPE { break }
+        point = longer
+        end += 1
+    }
+    push_encoded(mut p.scratch, point)
+    end
+}
+
+@inline
+priv fn is_octal(c: u8) -> bool { c >= '0' && c <= '7' }
+
+priv fn scan_template(mut p: Parser, from: u64, complete: Token, partial: Token) fails { SyntaxError } {
+    let at = from + 1
+    p.scratch.clear()
+    while at < p.src.len() {
+        let c = p.src[at]
+        if c == '`' {
+            name_scratch(mut p)
+            finish(mut p, complete, at + 1)
+            return
+        }
+        if c == '$' && byte_at(p.src, at + 1) == '{' {
+            name_scratch(mut p)
+            finish(mut p, partial, at + 2)
+            return
+        }
+        if c == '\\' {
+            at = scan_escape(mut p, at + 1, true)?
+        } else if c == '\r' {
+            p.scratch.push_byte('\n')
+            at += line_break_at(p.src, at)
+        } else {
+            p.scratch.push_byte(c)
+            at += 1
+        }
+    }
+    fail error_at(.UnterminatedTemplate, from.to_u32())
+}
+
+priv fn rescan_template(mut p: Parser) fails { SyntaxError } {
+    if p.lexeme.token != .BraceRight { fail unexpected(p) }
+    scan_template(mut p, p.lexeme.start.to_u64(), .TemplateTail, .TemplateMiddle)?
+}
+
+priv fn scan_dot(mut p: Parser, at: u64) fails { SyntaxError } {
+    let follower = byte_at(p.src, at + 1)
+    if is_digit(follower) {
+        scan_decimal(mut p, at, at)?
+    } else if follower == '.' && byte_at(p.src, at + 2) == '.' {
+        finish(mut p, .Ellipsis, at + 3)
+    } else {
+        finish(mut p, .Dot, at + 1)
+    }
+}
+
+priv fn scan_equals(mut p: Parser, at: u64) {
+    let follower = byte_at(p.src, at + 1)
+    if follower == '>' {
+        finish(mut p, .Arrow, at + 2)
+    } else if follower != '=' {
+        finish(mut p, .Assign, at + 1)
+    } else if byte_at(p.src, at + 2) == '=' {
+        finish(mut p, .StrictEqual, at + 3)
+    } else {
+        finish(mut p, .Equal, at + 2)
+    }
+}
+
+priv fn scan_bang(mut p: Parser, at: u64) {
+    if byte_at(p.src, at + 1) != '=' {
+        finish(mut p, .Not, at + 1)
+    } else if byte_at(p.src, at + 2) == '=' {
+        finish(mut p, .StrictNotEqual, at + 3)
+    } else {
+        finish(mut p, .NotEqual, at + 2)
+    }
+}
+
+priv fn scan_repeated(mut p: Parser, at: u64, single: Token, double: Token, assign: Token) {
+    let follower = byte_at(p.src, at + 1)
+    if follower == p.src[at] {
+        finish(mut p, double, at + 2)
+    } else if follower == '=' {
+        finish(mut p, assign, at + 2)
+    } else {
+        finish(mut p, single, at + 1)
+    }
+}
+
+priv fn scan_doubled(mut p: Parser, at: u64, single: Token, double: Token, assign: Token, double_assign: Token) {
+    if byte_at(p.src, at + 1) == p.src[at] {
+        scan_assignable(mut p, at + 1, double, double_assign)
+    } else {
+        scan_assignable(mut p, at, single, assign)
+    }
+}
+
+priv fn scan_assignable(mut p: Parser, at: u64, plain: Token, assign: Token) {
+    if byte_at(p.src, at + 1) == '=' {
+        finish(mut p, assign, at + 2)
+    } else {
+        finish(mut p, plain, at + 1)
+    }
+}
+
+priv fn scan_greater(mut p: Parser, at: u64) {
+    if byte_at(p.src, at + 1) != '>' {
+        scan_assignable(mut p, at, .Greater, .GreaterEqual)
+    } else if byte_at(p.src, at + 2) != '>' {
+        scan_assignable(mut p, at + 1, .ShiftRight, .ShiftRightAssign)
+    } else {
+        scan_assignable(mut p, at + 2, .ShiftRightUnsigned, .ShiftRightUnsignedAssign)
+    }
+}
+
+priv fn scan_question(mut p: Parser, at: u64) {
+    let follower = byte_at(p.src, at + 1)
+    if follower == '?' {
+        scan_assignable(mut p, at + 1, .Coalesce, .CoalesceAssign)
+    } else if follower == '.' && !is_digit(byte_at(p.src, at + 2)) {
+        finish(mut p, .QuestionDot, at + 2)
+    } else {
+        finish(mut p, .Question, at + 1)
+    }
+}
+
+priv fn scan_number(mut p: Parser, from: u64) fails { SyntaxError } {
+    let follower = byte_at(p.src, from + 1)
+    if p.src[from] != '0' {
+        let end = digits_end(p.src, from)?
+        scan_decimal(mut p, from, end)?
+        return
+    }
+    match follower {
+        'x' | 'X' => scan_radix(mut p, from, 4)?
+        'o' | 'O' => scan_radix(mut p, from, 3)?
+        'b' | 'B' => scan_radix(mut p, from, 1)?
+        '_' => fail error_at(.InvalidNumber, from.to_u32())
+        digit if is_digit(digit) => scan_legacy(mut p, from)?
+        _ => scan_decimal(mut p, from, from + 1)?
+    }
+}
+
+priv fn digits_end(src: [u8], from: u64) -> u64 fails { SyntaxError } {
+    let at = from
+    while at < src.len() {
+        if src[at] == '_' {
+            if !is_digit(byte_at(src, at + 1)) || !is_digit(src[at - 1]) { fail error_at(.InvalidNumber, at.to_u32()) }
+        } else if !is_digit(src[at]) {
+            break
+        }
+        at += 1
+    }
+    at
+}
+
+priv fn scan_decimal(mut p: Parser, from: u64, integer_end: u64) fails { SyntaxError } {
+    let at = integer_end
+    if byte_at(p.src, at) == 'n' && at > from && !p.lexeme.octal {
+        copy_digits(mut p, from, at)
+        name_scratch(mut p)
+        finish_number(mut p, .BigInt, at + 1)?
+        return
+    }
+    if byte_at(p.src, at) == '.' {
+        at += 1
+        if is_digit(byte_at(p.src, at)) { at = digits_end(p.src, at)? }
+    }
+    if byte_at(p.src, at) | 32 == 'e' {
+        at += 1
+        if byte_at(p.src, at) == '+' || byte_at(p.src, at) == '-' { at += 1 }
+        if !is_digit(byte_at(p.src, at)) { fail error_at(.InvalidNumber, from.to_u32()) }
+        at = digits_end(p.src, at)?
+    }
+    p.number = if at == integer_end && at - from <= EXACT_INTEGER_DIGITS {
+        small_integer(p.src[from..at])
+    } else {
+        copy_digits(mut p, from, at)
+        std.num.parse_f64_bytes(p.scratch) catch { std.Malformed { .. } => fail error_at(.InvalidNumber, from.to_u32()) }
+    }
+    finish_number(mut p, .Number, at)?
+}
+
+priv fn small_integer(digits: [u8]) -> f64 {
+    let value: u64 = 0
+    for c in digits {
+        if c != '_' { value = value * 10 + (c - '0').to_u64() }
+    }
+    value.to_f64()
+}
+
+priv fn copy_digits(mut p: Parser, from: u64, to: u64) {
+    p.scratch.clear()
+    if p.src[from] == '.' { p.scratch.push_byte('0') }
+    for i in from..to {
+        let c = p.src[i]
+        if c == '_' || c == '.' && !is_digit(byte_at(p.src, i + 1)) { continue }
+        p.scratch.push_byte(c)
+    }
+}
+
+priv fn finish_number(mut p: Parser, token: Token, end: u64) fails { SyntaxError } {
+    if end < p.src.len() && (p.src[end] == '\\' || is_part_point(decode(p.src, end).point)) {
+        fail error_at(.InvalidNumber, p.lexeme.start)
+    }
+    finish(mut p, token, end)
+}
+
+priv fn scan_legacy(mut p: Parser, from: u64) fails { SyntaxError } {
+    let at = from
+    let is_all_octal = true
+    while is_digit(byte_at(p.src, at)) {
+        is_all_octal = is_all_octal && is_octal(p.src[at])
+        at += 1
+    }
+    p.lexeme.octal = true
+    if is_all_octal {
+        p.number = radix_value(p.src[from..at], 3)
+        finish_number(mut p, .Number, at)?
+    } else {
+        scan_decimal(mut p, from, at)?
+    }
+}
+
+priv fn scan_radix(mut p: Parser, from: u64, bits: u32) fails { SyntaxError } {
+    let base = 1u32 << bits
+    let digits = from + 2
+    let at = digits
+    while at < p.src.len() {
+        if p.src[at] == '_' {
+            if at == digits || p.src[at - 1] == '_' || !is_radix_digit(byte_at(p.src, at + 1), base) {
+                fail error_at(.InvalidNumber, at.to_u32())
+            }
+        } else if !is_radix_digit(p.src[at], base) {
+            break
+        }
+        at += 1
+    }
+    if at == digits { fail error_at(.InvalidNumber, from.to_u32()) }
+    if byte_at(p.src, at) == 'n' {
+        copy_digits(mut p, from, at)
+        name_scratch(mut p)
+        finish_number(mut p, .BigInt, at + 1)?
+        return
+    }
+    p.number = radix_value(p.src[digits..at], bits)
+    finish_number(mut p, .Number, at)?
+}
+
+@inline
+priv fn is_radix_digit(c: u8, base: u32) -> bool {
+    match hex_value(c) {
+        .Some(digit) => digit < base
+        .None => false
+    }
+}
+
+priv fn radix_value(digits: [u8], bits: u32) -> f64 {
+    let mantissa: u64 = 0
+    let dropped: u64 = 0
+    let is_inexact = false
+    for c in digits {
+        let .Some(digit) = hex_value(c) else { continue }
+        for shift in 0..bits {
+            let bit = (digit >> (bits - 1 - shift)) & 1
+            if mantissa < TOP_BIT {
+                mantissa = (mantissa << 1) | bit.to_u64()
+            } else {
+                dropped += 1
+                is_inexact = is_inexact || bit == 1
+            }
+        }
+    }
+    if is_inexact { mantissa = mantissa | 1 }
+    let value = mantissa.to_f64()
+    for _ in 0..std.num.min(dropped, LARGEST_EXPONENT) { value = value * 2.0 }
+    value
+}
+
+priv fn regexp_end(src: [u8], from: u64) -> u64 fails { SyntaxError } {
+    let at = from
+    let in_class = false
+    while at < src.len() && line_break_at(src, at) == 0 {
+        match src[at] {
+            '/' if !in_class => return at
+            '[' => in_class = true
+            ']' => in_class = false
+            '\\' => {
+                at += 1
+                if at < src.len() && line_break_at(src, at) > 0 { break }
+            }
+            _ => {}
+        }
+        at += 1
+    }
+    fail error_at(.UnterminatedRegExp, (from - 1).to_u32())
+}
+
+priv fn scan_regexp(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let from = start.to_u64() + 1
+    let at = regexp_end(p.src, from)?
+    let end = ascii_name_end(p.src, at + 1)
+    if continues_wide(p.src, end) && (p.src[end] == '\\' || is_part_point(decode(p.src, end).point)) {
+        fail error_at(.InvalidRegExpFlags, end.to_u32())
+    }
+    check_regexp(p.src, from, at, end)?
+    let pattern = intern_range(mut p.tree.names, p.src, from, at)
+    let flags = intern_range(mut p.tree.names, p.src, at + 1, end)
+    finish(mut p, .End, end)
+    next(mut p)?
+    push(mut p, start, .RegExpLiteral { pattern, flags })
+}

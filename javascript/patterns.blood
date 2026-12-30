@@ -1,0 +1,320 @@
+// Assignment targets, binding patterns, objects and property keys. See docs/design.md.
+namespace javascript
+
+priv const PARAMETER: u8 = 16
+priv const UNIQUE_PARAMETER: u8 = 32
+priv const LET_OR_CONST: u8 = 64
+priv const EXPORTED: u8 = 128
+
+@derive(Copy)
+priv struct Key { id: Id, computed: bool }
+
+@derive(Copy)
+priv struct ObjectFlaws { shorthand_at: u32, protos: u32, proto_at: u32 }
+
+priv fn check_assign_target(mut p: Parser, id: Id) fails { SyntaxError } {
+    if data(p, id) is .ObjectExpression(_) | .ArrayExpression(_) {
+        to_pattern(mut p, id, false)?
+    } else {
+        check_simple_target(p, id, true)?
+    }
+}
+
+priv fn check_simple_target(p: Parser, id: Id, allow_call: bool) fails { SyntaxError } {
+    let at = start_of(p, id)
+    match data(p, id) {
+        .Identifier(name) => if p.context.strict && is_eval_or_arguments(name) { fail error_at(.StrictBinding, at) }
+        .MemberExpression { .. } => {}
+        .CallExpression { .. } => {
+            if !allow_call || p.context.strict { fail error_at(.InvalidAssignmentTarget, at) }
+        }
+        _ => fail error_at(.InvalidAssignmentTarget, at)
+    }
+}
+
+priv fn to_pattern(mut p: Parser, id: Id, is_binding: bool) fails { SyntaxError } {
+    let node = p.tree.nodes[id.raw]
+    let is_simple = node.data is .Identifier(_) | .MemberExpression { .. }
+    if (is_binding || !is_simple) && contains_id(p.parenthesized, id) { fail error_at(.InvalidPattern, node.start) }
+    match node.data {
+        .Identifier(_) => if !is_binding { check_simple_target(p, id, false)? }
+        .MemberExpression { .. } => if is_binding { fail error_at(.InvalidPattern, node.start) }
+        .ObjectExpression(list) => {
+            set_data(mut p, id, .ObjectPattern(list))
+            properties_to_pattern(mut p, list, is_binding)?
+        }
+        .ObjectPattern(list) => if is_binding { properties_to_pattern(mut p, list, is_binding)? }
+        .ArrayExpression(list) => {
+            set_data(mut p, id, .ArrayPattern(list))
+            items_to_pattern(mut p, list, is_binding)?
+        }
+        .ArrayPattern(list) => if is_binding { items_to_pattern(mut p, list, is_binding)? }
+        .AssignmentExpression { operator, left, right } => {
+            if operator != .Assign { fail error_at(.InvalidPattern, node.start) }
+            set_data(mut p, id, .AssignmentPattern { left, right })
+            to_pattern(mut p, left, is_binding)?
+        }
+        .AssignmentPattern { left, .. } => to_pattern(mut p, left, is_binding)?
+        .SpreadElement(argument) => {
+            if contains_id(p.rests_before_comma, id) { fail error_at(.RestNotLast, node.start) }
+            if data(p, argument) is .AssignmentExpression { .. } { fail error_at(.RestWithInitializer, node.start) }
+            set_data(mut p, id, .RestElement(argument))
+            to_pattern(mut p, argument, is_binding)?
+        }
+        .RestElement(argument) => if is_binding { to_pattern(mut p, argument, is_binding)? }
+        .Hole => {}
+        _ => fail error_at(.InvalidAssignmentTarget, node.start)
+    }
+}
+
+priv fn items_to_pattern(mut p: Parser, list: List, is_binding: bool) fails { SyntaxError } {
+    for i in 0..list_len(p, list) {
+        to_pattern(mut p, item(p, list, i), is_binding)?
+    }
+}
+
+priv fn properties_to_pattern(mut p: Parser, list: List, is_binding: bool) fails { SyntaxError } {
+    for i in 0..list_len(p, list) {
+        let id = item(p, list, i)
+        if data(p, id) is .Property { value, kind, .. } {
+            if kind != .Init { fail error_at(.InvalidPattern, start_of(p, id)) }
+            to_pattern(mut p, value, is_binding)?
+            continue
+        }
+        to_pattern(mut p, id, is_binding)?
+        if data(p, id) is .RestElement(argument) {
+            if data(p, argument) is .ObjectPattern(_) | .ArrayPattern(_) {
+                fail error_at(.InvalidPattern, start_of(p, argument))
+            }
+        }
+    }
+}
+
+priv fn declare_pattern(mut p: Parser, id: Id, kind: u8) fails { SyntaxError } {
+    let node = p.tree.nodes[id.raw]
+    match node.data {
+        .Identifier(name) => declare_name(mut p, name, kind, node.start)?
+        .ObjectPattern(list) => {
+            for i in 0..list_len(p, list) {
+                let property = item(p, list, i)
+                let target = if data(p, property) is .Property { value, .. } { value } else { property }
+                declare_pattern(mut p, target, kind)?
+            }
+        }
+        .ArrayPattern(list) => {
+            for i in 0..list_len(p, list) { declare_pattern(mut p, item(p, list, i), kind)? }
+        }
+        .AssignmentPattern { left, .. } => declare_pattern(mut p, left, kind)?
+        .RestElement(argument) => declare_pattern(mut p, argument, kind)?
+        _ => {}
+    }
+}
+
+priv fn declare_name(mut p: Parser, name: Name, kind: u8, at: u32) fails { SyntaxError } {
+    if p.context.strict && is_strict_unbindable(name) { fail error_at(.StrictBinding, at) }
+    match kind {
+        EXPORTED => export_name(mut p, name, at)?
+        LET_OR_CONST => {
+            if name == word(.Let) { fail error_at(.LetBinding, at) }
+            declare(mut p, name, LEXICAL, at)?
+        }
+        PARAMETER | UNIQUE_PARAMETER => {
+            let is_taken = kind == UNIQUE_PARAMETER && is_declared_here(p, name)
+            if is_taken { fail error_at(.DuplicateParameter, at) }
+            bind(mut p, name, VARIABLE)
+        }
+        _ => declare(mut p, name, kind, at)?
+    }
+}
+
+priv fn parse_binding(mut p: Parser) -> Id fails { SyntaxError } {
+    match token(p) {
+        .BracketLeft => parse_array_pattern(mut p)?
+        .BraceLeft => parse_object_pattern(mut p)?
+        _ => parse_identifier(mut p)?
+    }
+}
+
+priv fn parse_binding_element(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    descend(mut p)?
+    let target = parse_binding(mut p)?
+    ascend(mut p)
+    parse_default(mut p, start, target)?
+}
+
+priv fn parse_default(mut p: Parser, start: u32, left: Id) -> Id fails { SyntaxError } {
+    if !eat(mut p, .Assign)? { return left }
+    let right = parse_assign(mut p, true)?
+    push(mut p, start, .AssignmentPattern { left, right })
+}
+
+priv fn parse_binding_rest(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    next(mut p)?
+    descend(mut p)?
+    let argument = parse_binding(mut p)?
+    ascend(mut p)
+    if token(p) == .Assign { fail error_at(.RestWithInitializer, p.lexeme.start) }
+    push(mut p, start, .RestElement(argument))
+}
+
+priv fn parse_array_pattern(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let base = list_base(p)
+    next(mut p)?
+    while token(p) != .BracketRight {
+        if token(p) == .Comma {
+            let hole = push_span(mut p, p.lexeme.start, p.lexeme.start, .Hole)
+            p.pending.push(hole)
+            next(mut p)?
+            continue
+        }
+        if token(p) == .Ellipsis {
+            let rest = parse_binding_rest(mut p)?
+            p.pending.push(rest)
+            if token(p) == .Comma { fail error_at(.RestNotLast, p.lexeme.start) }
+            if token(p) != .BracketRight { fail unexpected(p) }
+            break
+        }
+        let element = parse_binding_element(mut p)?
+        p.pending.push(element)
+        if token(p) != .BracketRight { expect(mut p, .Comma)? }
+    }
+    next(mut p)?
+    let list = close_list(mut p, base)
+    push(mut p, start, .ArrayPattern(list))
+}
+
+priv fn parse_object_pattern(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let base = list_base(p)
+    next(mut p)?
+    while token(p) != .BraceRight {
+        if token(p) == .Ellipsis {
+            let rest_start = p.lexeme.start
+            next(mut p)?
+            let argument = parse_identifier(mut p)?
+            let rest = push(mut p, rest_start, .RestElement(argument))
+            p.pending.push(rest)
+            if token(p) == .Comma { fail error_at(.RestNotLast, p.lexeme.start) }
+            if token(p) != .BraceRight { fail unexpected(p) }
+            break
+        }
+        let property = parse_binding_property(mut p)?
+        p.pending.push(property)
+        if token(p) != .BraceRight { expect(mut p, .Comma)? }
+    }
+    next(mut p)?
+    let list = close_list(mut p, base)
+    push(mut p, start, .ObjectPattern(list))
+}
+
+priv fn parse_binding_property(mut p: Parser) -> Id fails { SyntaxError } {
+    let first = p.lexeme
+    let key = parse_property_key(mut p)?
+    let is_shorthand = !eat(mut p, .Colon)?
+    let value = if is_shorthand {
+        parse_shorthand(mut p, first)?
+    } else {
+        parse_binding_element(mut p)?
+    }
+    push(mut p, first.start, .Property {
+        key: key.id, value, kind: .Init, computed: key.computed, shorthand: is_shorthand,
+    })
+}
+
+priv fn parse_shorthand(mut p: Parser, first: Lexeme) -> Id fails { SyntaxError } {
+    if first.token != .Name {
+        fail if is_word(first.token) { error_at(.ReservedWord, first.start) } else { unexpected(p) }
+    }
+    check_reference_name(mut p, first.name, first.start)?
+    let target = push_span(mut p, first.start, first.end, .Identifier(first.name))
+    parse_default(mut p, first.start, target)?
+}
+
+@inline
+priv fn starts_key(t: Token) -> bool { is_word(t) || t is .String | .Number | .BigInt | .BracketLeft }
+
+priv fn parse_property_key(mut p: Parser) -> Key fails { SyntaxError } {
+    if is_word(token(p)) { return Key { id: parse_identifier_name(mut p)?, computed: false } }
+    if token(p) is .String | .Number | .BigInt { return Key { id: parse_primary(mut p)?, computed: false } }
+    expect(mut p, .BracketLeft)?
+    let id = parse_assign(mut p, true)?
+    expect(mut p, .BracketRight)?
+    Key { id, computed: true }
+}
+
+priv fn key_is(p: Parser, key: Key, w: Word) -> bool {
+    if key.computed { return false }
+    match data(p, key.id) {
+        .Identifier(name) | .StringLiteral(name) => name == word(w)
+        _ => false
+    }
+}
+
+priv fn parse_object(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let base = list_base(p)
+    let flaws = ObjectFlaws { shorthand_at: NOWHERE, protos: 0, proto_at: NOWHERE }
+    next(mut p)?
+    while token(p) != .BraceRight {
+        let member = if token(p) == .Ellipsis { parse_spread(mut p)? } else { parse_property(mut p, mut flaws)? }
+        p.pending.push(member)
+        if token(p) != .BraceRight { expect(mut p, .Comma)? }
+    }
+    next(mut p)?
+    let list = close_list(mut p, base)
+    let object = push(mut p, start, .ObjectExpression(list))
+    if flaws.shorthand_at != NOWHERE {
+        p.unresolved.push(Unresolved { object, error: error_at(.ShorthandInitializer, flaws.shorthand_at) })
+    }
+    if flaws.protos > 1 {
+        p.unresolved.push(Unresolved { object, error: error_at(.DuplicateProto, flaws.proto_at) })
+    }
+    object
+}
+
+priv fn parse_property(mut p: Parser, mut flaws: ObjectFlaws) -> Id fails { SyntaxError } {
+    let first = p.lexeme
+    let kind = PropertyKind.Init
+    let is_async = false
+    if at_word(p, .Get) || at_word(p, .Set) || at_word(p, .Async) {
+        let ahead = peek(mut p)?
+        if at_word(p, .Async) {
+            is_async = !ahead.newline && (starts_key(ahead.token) || ahead.token == .Star)
+        } else if starts_key(ahead.token) {
+            kind = if at_word(p, .Get) { .Get } else { .Set }
+        }
+        if is_async || kind != .Init { next(mut p)? }
+    }
+    let is_generator = kind == .Init && eat(mut p, .Star)?
+    let key = parse_property_key(mut p)?
+    if kind != .Init || is_async || is_generator || token(p) == .ParenLeft {
+        let value = parse_method(mut p, method_context(p, is_async, is_generator, false))?
+        if kind == .Init { kind = .Method }
+        check_accessor(p, value, kind)?
+        return push(mut p, first.start, .Property { key: key.id, value, kind, computed: key.computed, shorthand: false })
+    }
+    if eat(mut p, .Colon)? {
+        if key_is(p, key, .Proto) {
+            flaws.protos += 1
+            flaws.proto_at = first.start
+        }
+        let value = parse_assign_cover(mut p, true)?
+        return push(mut p, first.start, .Property { key: key.id, value, kind, computed: key.computed, shorthand: false })
+    }
+    if token(p) == .Assign && flaws.shorthand_at == NOWHERE { flaws.shorthand_at = p.lexeme.start }
+    let value = parse_shorthand(mut p, first)?
+    push(mut p, first.start, .Property { key: key.id, value, kind, computed: false, shorthand: true })
+}
+
+priv fn check_accessor(p: Parser, function: Id, kind: PropertyKind) fails { SyntaxError } {
+    let .FunctionExpression(shape) = data(p, function) else { return }
+    let count = list_len(p, shape.params)
+    let at = start_of(p, function)
+    if kind == .Get && count != 0 { fail error_at(.GetterParameters, at) }
+    if kind == .Set && (count != 1 || data(p, item(p, shape.params, 0)) is .RestElement(_)) {
+        fail error_at(.SetterParameters, at)
+    }
+}

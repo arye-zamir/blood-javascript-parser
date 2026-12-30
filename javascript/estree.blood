@@ -1,0 +1,769 @@
+// Writes a tree as ESTree JSON. See docs/usage.md.
+namespace javascript
+
+priv const OFFSET_STRIDE: u64 = 256
+priv const LARGEST_EXACT_INTEGER: f64 = 9007199254740992.0
+priv const LIMB: u64 = 1000000000
+priv const LIMB_DIGITS: u64 = 9
+priv const PLAIN_NUMBER_END: i64 = 21
+priv const PLAIN_FRACTION_START: i64 = -6
+
+priv struct Output {
+    json: std.bytes.Bytes
+    is_ascii: bool
+    checkpoints: Vec<u32>
+    spine: Vec<Id>
+}
+
+pub fn Tree.to_estree(tree: Tree, source: str) -> str {
+    let bytes: [u8] = source
+    let out = Output {
+        json: std.bytes.Bytes.with_capacity(tree.nodes.len() * 64), is_ascii: true, checkpoints: [], spine: [],
+    }
+    out.index(bytes)
+    write_node(tree, bytes, mut out, tree.root())
+    std.text.from_utf8_lossy(out.json).clone()
+}
+
+priv fn Output.index(mut out: Output, source: [u8]) {
+    for c in source { if c >= 0x80 { out.is_ascii = false } }
+    if out.is_ascii { return }
+    let units: u32 = 0
+    let from: u64 = 0
+    while from < source.len() {
+        out.checkpoints.push(units)
+        let to = std.num.min(from + OFFSET_STRIDE, source.len())
+        units += utf16_len(source[from..to])
+        from = to
+    }
+    out.checkpoints.push(units)
+}
+
+priv fn Output.offset(out: Output, source: [u8], at: u32) -> u32 {
+    if out.is_ascii { return at }
+    let checkpoint = at.to_u64() / OFFSET_STRIDE
+    out.checkpoints[checkpoint] + utf16_len(source[checkpoint * OFFSET_STRIDE..at.to_u64()])
+}
+
+@inline
+priv fn Output.text(mut out: Output, text: str) { out.json.push_bytes(text) }
+
+priv fn Output.key(mut out: Output, name: str) {
+    out.text(",\"")
+    out.text(name)
+    out.text("\":")
+}
+
+priv fn Output.flag(mut out: Output, name: str, value: bool) {
+    out.key(name)
+    out.text(if value { "true" } else { "false" })
+}
+
+priv fn Output.word(mut out: Output, name: str, value: str) {
+    out.key(name)
+    out.quoted(value)
+}
+
+priv fn Output.quoted(mut out: Output, text: [u8]) {
+    out.json.push_byte('"')
+    let plain_from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        let is_surrogate = c == 0xED && text[i + 1] >= 0xA0
+        if c >= 0x20 && c != '"' && c != '\\' && !is_surrogate {
+            i += 1
+            continue
+        }
+        out.json.push_bytes(text[plain_from..i])
+        let decoded = decode(text, i)
+        out.escaped(decoded.point)
+        i += decoded.width
+        plain_from = i
+    }
+    out.json.push_bytes(text[plain_from..text.len()])
+    out.json.push_byte('"')
+}
+
+priv fn Output.escaped(mut out: Output, point: u32) {
+    match point {
+        0x22 => out.text("\\\"")
+        0x5C => out.text("\\\\")
+        0x08 => out.text("\\b")
+        0x09 => out.text("\\t")
+        0x0A => out.text("\\n")
+        0x0C => out.text("\\f")
+        0x0D => out.text("\\r")
+        _ => {
+            out.text("\\u")
+            for shift in [12u32, 8, 4, 0] { out.json.push_byte(hex_digit((point >> shift) & 15)) }
+        }
+    }
+}
+
+priv fn hex_digit(value: u32) -> u8 {
+    let small = value.to_u8()
+    if small < 10 { small + '0' } else { small - 10 + 'a' }
+}
+
+priv fn open_node(source: [u8], mut out: Output, node: Node, kind: str) {
+    let start = out.offset(source, node.start)
+    let end = out.offset(source, node.end)
+    out.text("{\"type\":\"")
+    out.text(kind)
+    out.text("\",\"start\":$start,\"end\":$end")
+}
+
+@inline
+priv fn Output.close(mut out: Output) { out.json.push_byte('}') }
+
+priv fn write_child(tree: Tree, source: [u8], mut out: Output, name: str, id: Id) {
+    out.key(name)
+    write_node(tree, source, mut out, id)
+}
+
+priv fn write_optional(tree: Tree, source: [u8], mut out: Output, name: str, id: OptionalId) {
+    out.key(name)
+    if id.get() is .Some(present) { write_node(tree, source, mut out, present) } else { out.text("null") }
+}
+
+priv fn write_list(tree: Tree, source: [u8], mut out: Output, name: str, list: List) {
+    out.key(name)
+    out.json.push_byte('[')
+    let items = tree.items(list)
+    for i in 0..items.len() {
+        if i > 0 { out.json.push_byte(',') }
+        write_node(tree, source, mut out, items[i])
+    }
+    out.json.push_byte(']')
+}
+
+priv fn write_decorators(tree: Tree, source: [u8], mut out: Output, decorators: List) {
+    if !tree.items(decorators).is_empty() { write_list(tree, source, mut out, "decorators", decorators) }
+}
+
+priv fn write_phase(mut out: Output, phase: ImportPhase) {
+    match phase {
+        .Evaluation => {}
+        .Defer => out.word("phase", "defer")
+        .Source => out.word("phase", "source")
+    }
+}
+
+priv fn spine_kind(data: Data) -> str {
+    match data {
+        .BinaryExpression { .. } => "BinaryExpression"
+        .LogicalExpression { .. } => "LogicalExpression"
+        .MemberExpression { .. } => "MemberExpression"
+        .CallExpression { .. } => "CallExpression"
+        .TaggedTemplateExpression { .. } => "TaggedTemplateExpression"
+        _ => ""
+    }
+}
+
+priv fn write_node(tree: Tree, source: [u8], mut out: Output, id: Id) {
+    let base = out.spine.len()
+    let at = id
+    while true {
+        let node = tree.node(at)
+        let is_deeper = match node.data {
+            .BinaryExpression { left, .. } | .LogicalExpression { left, .. } => {
+                open_spine(source, mut out, at, node, "left")
+                at = left
+                true
+            }
+            .MemberExpression { object, .. } => {
+                open_spine(source, mut out, at, node, "object")
+                at = object
+                true
+            }
+            .CallExpression { callee, .. } => {
+                open_spine(source, mut out, at, node, "callee")
+                at = callee
+                true
+            }
+            .TaggedTemplateExpression { tag, .. } => {
+                open_spine(source, mut out, at, node, "tag")
+                at = tag
+                true
+            }
+            _ => false
+        }
+        if !is_deeper { break }
+    }
+    write_plain(tree, source, mut out, tree.node(at))
+    while out.spine.len() > base {
+        let last = out.spine.len() - 1
+        let pending = out.spine[last]
+        out.spine.truncate(last)
+        close_spine(tree, source, mut out, tree.data(pending))
+    }
+}
+
+priv fn open_spine(source: [u8], mut out: Output, id: Id, node: Node, first: str) {
+    open_node(source, mut out, node, spine_kind(node.data))
+    out.key(first)
+    out.spine.push(id)
+}
+
+priv fn close_spine(tree: Tree, source: [u8], mut out: Output, data: Data) {
+    match data {
+        .BinaryExpression { operator, right, .. } => {
+            out.word("operator", operator.text())
+            write_child(tree, source, mut out, "right", right)
+        }
+        .LogicalExpression { operator, right, .. } => {
+            out.word("operator", operator.text())
+            write_child(tree, source, mut out, "right", right)
+        }
+        .MemberExpression { property, computed, optional, .. } => {
+            write_child(tree, source, mut out, "property", property)
+            out.flag("computed", computed)
+            out.flag("optional", optional)
+        }
+        .CallExpression { arguments, optional, .. } => {
+            write_list(tree, source, mut out, "arguments", arguments)
+            out.flag("optional", optional)
+        }
+        .TaggedTemplateExpression { quasi, .. } => write_child(tree, source, mut out, "quasi", quasi)
+        _ => {}
+    }
+    out.close()
+}
+
+priv fn write_plain(tree: Tree, source: [u8], mut out: Output, node: Node) {
+    match node.data {
+        .Hole => out.text("null")
+        .Program { body, goal } => {
+            open_node(source, mut out, node, "Program")
+            write_list(tree, source, mut out, "body", body)
+            out.word("sourceType", if goal == .Module { "module" } else { "script" })
+            out.close()
+        }
+        .Identifier(name) => write_name(tree, source, mut out, node, "Identifier", name)
+        .PrivateIdentifier(name) => write_name(tree, source, mut out, node, "PrivateIdentifier", name)
+        .NullLiteral | .BooleanLiteral(_) | .NumericLiteral(_) | .StringLiteral(_) | .BigIntLiteral(_) |
+            .RegExpLiteral { .. } => write_literal(tree, source, mut out, node)
+        .TemplateElement { cooked, tail } => write_template_element(tree, source, mut out, node, cooked, tail)
+        .ExpressionStatement { .. } | .BlockStatement(_) | .EmptyStatement | .DebuggerStatement | .WithStatement { .. } |
+            .ReturnStatement(_) | .LabeledStatement { .. } | .BreakStatement(_) | .ContinueStatement(_) |
+            .IfStatement { .. } | .SwitchStatement { .. } | .SwitchCase { .. } | .ThrowStatement(_) | .TryStatement { .. } |
+            .CatchClause { .. } | .WhileStatement { .. } | .DoWhileStatement { .. } | .ForStatement { .. } |
+            .ForInStatement { .. } | .ForOfStatement { .. } | .VariableDeclaration { .. } | .VariableDeclarator { .. } =>
+            write_statement(tree, source, mut out, node)
+        .ClassDeclaration(_) | .ClassExpression(_) | .ClassBody(_) | .MethodDefinition { .. } | .PropertyDefinition(_) |
+            .AccessorProperty(_) | .StaticBlock(_) | .Decorator(_) => write_class(tree, source, mut out, node)
+        .ImportDeclaration { .. } | .ImportSpecifier { .. } | .ImportDefaultSpecifier(_) | .ImportNamespaceSpecifier(_) |
+            .ImportAttribute { .. } | .ExportNamedDeclaration { .. } | .ExportSpecifier { .. } |
+            .ExportDefaultDeclaration(_) | .ExportAllDeclaration { .. } => write_module_item(tree, source, mut out, node)
+        _ => write_expression(tree, source, mut out, node)
+    }
+}
+
+priv fn write_name(tree: Tree, source: [u8], mut out: Output, node: Node, kind: str, name: Name) {
+    open_node(source, mut out, node, kind)
+    out.key("name")
+    out.quoted(tree.bytes(name))
+    out.close()
+}
+
+priv fn write_literal(tree: Tree, source: [u8], mut out: Output, node: Node) {
+    open_node(source, mut out, node, "Literal")
+    out.key("value")
+    match node.data {
+        .BooleanLiteral(value) => out.text(if value { "true" } else { "false" })
+        .NumericLiteral(number) => out.text(number_text(tree.number(number)))
+        .StringLiteral(name) => out.quoted(tree.bytes(name))
+        .RegExpLiteral { .. } => out.text("{}")
+        _ => out.text("null")
+    }
+    out.key("raw")
+    out.quoted(source[node.start..node.end])
+    if node.data is .BigIntLiteral(name) { out.word("bigint", bigint_text(tree.bytes(name))) }
+    if node.data is .RegExpLiteral { pattern, flags } {
+        out.text(",\"regex\":{\"pattern\":")
+        out.quoted(tree.bytes(pattern))
+        out.key("flags")
+        out.quoted(tree.bytes(flags))
+        out.close()
+    }
+    out.close()
+}
+
+priv fn write_template_element(tree: Tree, source: [u8], mut out: Output, node: Node, cooked: OptionalName, tail: bool) {
+    open_node(source, mut out, node, "TemplateElement")
+    out.text(",\"value\":{\"raw\":")
+    out.quoted(without_carriage_returns(source[node.start..node.end]))
+    out.key("cooked")
+    if cooked.get() is .Some(name) { out.quoted(tree.bytes(name)) } else { out.text("null") }
+    out.close()
+    out.flag("tail", tail)
+    out.close()
+}
+
+priv fn without_carriage_returns(text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let ends_pair = text[i] == '\n' && i > 0 && text[i - 1] == '\r'
+        if !ends_pair { out.push_byte(if text[i] == '\r' { '\n' } else { text[i] }) }
+    }
+    move out
+}
+
+priv fn write_statement(tree: Tree, source: [u8], mut out: Output, node: Node) {
+    match node.data {
+        .ExpressionStatement { expression, directive } => {
+            open_node(source, mut out, node, "ExpressionStatement")
+            write_child(tree, source, mut out, "expression", expression)
+            if directive {
+                let literal = tree.node(expression)
+                out.key("directive")
+                out.quoted(source[literal.start + 1..literal.end - 1])
+            }
+        }
+        .BlockStatement(body) => {
+            open_node(source, mut out, node, "BlockStatement")
+            write_list(tree, source, mut out, "body", body)
+        }
+        .EmptyStatement => open_node(source, mut out, node, "EmptyStatement")
+        .DebuggerStatement => open_node(source, mut out, node, "DebuggerStatement")
+        .WithStatement { object, body } => {
+            open_node(source, mut out, node, "WithStatement")
+            write_child(tree, source, mut out, "object", object)
+            write_child(tree, source, mut out, "body", body)
+        }
+        .ReturnStatement(argument) => {
+            open_node(source, mut out, node, "ReturnStatement")
+            write_optional(tree, source, mut out, "argument", argument)
+        }
+        .LabeledStatement { label, body } => {
+            open_node(source, mut out, node, "LabeledStatement")
+            write_child(tree, source, mut out, "body", body)
+            write_child(tree, source, mut out, "label", label)
+        }
+        .BreakStatement(label) => {
+            open_node(source, mut out, node, "BreakStatement")
+            write_optional(tree, source, mut out, "label", label)
+        }
+        .ContinueStatement(label) => {
+            open_node(source, mut out, node, "ContinueStatement")
+            write_optional(tree, source, mut out, "label", label)
+        }
+        .IfStatement { condition, consequent, alternate } => {
+            open_node(source, mut out, node, "IfStatement")
+            write_child(tree, source, mut out, "test", condition)
+            write_child(tree, source, mut out, "consequent", consequent)
+            write_optional(tree, source, mut out, "alternate", alternate)
+        }
+        .SwitchStatement { discriminant, cases } => {
+            open_node(source, mut out, node, "SwitchStatement")
+            write_child(tree, source, mut out, "discriminant", discriminant)
+            write_list(tree, source, mut out, "cases", cases)
+        }
+        .SwitchCase { condition, consequent } => {
+            open_node(source, mut out, node, "SwitchCase")
+            write_list(tree, source, mut out, "consequent", consequent)
+            write_optional(tree, source, mut out, "test", condition)
+        }
+        .ThrowStatement(argument) => {
+            open_node(source, mut out, node, "ThrowStatement")
+            write_child(tree, source, mut out, "argument", argument)
+        }
+        .TryStatement { block, handler, finalizer } => {
+            open_node(source, mut out, node, "TryStatement")
+            write_child(tree, source, mut out, "block", block)
+            write_optional(tree, source, mut out, "handler", handler)
+            write_optional(tree, source, mut out, "finalizer", finalizer)
+        }
+        .CatchClause { param, body } => {
+            open_node(source, mut out, node, "CatchClause")
+            write_optional(tree, source, mut out, "param", param)
+            write_child(tree, source, mut out, "body", body)
+        }
+        .WhileStatement { condition, body } => {
+            open_node(source, mut out, node, "WhileStatement")
+            write_child(tree, source, mut out, "test", condition)
+            write_child(tree, source, mut out, "body", body)
+        }
+        .DoWhileStatement { body, condition } => {
+            open_node(source, mut out, node, "DoWhileStatement")
+            write_child(tree, source, mut out, "body", body)
+            write_child(tree, source, mut out, "test", condition)
+        }
+        .ForStatement { init, condition, update, body } => {
+            open_node(source, mut out, node, "ForStatement")
+            write_optional(tree, source, mut out, "init", init)
+            write_optional(tree, source, mut out, "test", condition)
+            write_optional(tree, source, mut out, "update", update)
+            write_child(tree, source, mut out, "body", body)
+        }
+        .ForInStatement { left, right, body } => {
+            open_node(source, mut out, node, "ForInStatement")
+            write_child(tree, source, mut out, "left", left)
+            write_child(tree, source, mut out, "right", right)
+            write_child(tree, source, mut out, "body", body)
+        }
+        .ForOfStatement { left, right, body, is_await } => {
+            open_node(source, mut out, node, "ForOfStatement")
+            out.flag("await", is_await)
+            write_child(tree, source, mut out, "left", left)
+            write_child(tree, source, mut out, "right", right)
+            write_child(tree, source, mut out, "body", body)
+        }
+        .VariableDeclaration { kind, declarations } => {
+            open_node(source, mut out, node, "VariableDeclaration")
+            write_list(tree, source, mut out, "declarations", declarations)
+            out.word("kind", kind.text())
+        }
+        .VariableDeclarator { target, init } => {
+            open_node(source, mut out, node, "VariableDeclarator")
+            write_child(tree, source, mut out, "id", target)
+            write_optional(tree, source, mut out, "init", init)
+        }
+        _ => {}
+    }
+    out.close()
+}
+
+pub fn VariableKind.text(kind: VariableKind) -> str {
+    match kind {
+        .Var => "var"
+        .Let => "let"
+        .Const => "const"
+        .Using => "using"
+        .AwaitUsing => "await using"
+    }
+}
+
+priv fn write_function(tree: Tree, source: [u8], mut out: Output, function: Function) {
+    write_optional(tree, source, mut out, "id", function.name)
+    out.flag("expression", false)
+    out.flag("generator", function.is_generator)
+    out.flag("async", function.is_async)
+    write_list(tree, source, mut out, "params", function.params)
+    write_child(tree, source, mut out, "body", function.body)
+}
+
+priv fn write_expression(tree: Tree, source: [u8], mut out: Output, node: Node) {
+    match node.data {
+        .FunctionDeclaration(function) => {
+            open_node(source, mut out, node, "FunctionDeclaration")
+            write_function(tree, source, mut out, function)
+        }
+        .FunctionExpression(function) => {
+            open_node(source, mut out, node, "FunctionExpression")
+            write_function(tree, source, mut out, function)
+        }
+        .ArrowFunctionExpression { params, body, is_async, is_expression } => {
+            open_node(source, mut out, node, "ArrowFunctionExpression")
+            out.text(",\"id\":null")
+            out.flag("expression", is_expression)
+            out.flag("generator", false)
+            out.flag("async", is_async)
+            write_list(tree, source, mut out, "params", params)
+            write_child(tree, source, mut out, "body", body)
+        }
+        .ThisExpression => open_node(source, mut out, node, "ThisExpression")
+        .Super => open_node(source, mut out, node, "Super")
+        .ArrayExpression(elements) => {
+            open_node(source, mut out, node, "ArrayExpression")
+            write_list(tree, source, mut out, "elements", elements)
+        }
+        .ArrayPattern(elements) => {
+            open_node(source, mut out, node, "ArrayPattern")
+            write_list(tree, source, mut out, "elements", elements)
+        }
+        .ObjectExpression(properties) => {
+            open_node(source, mut out, node, "ObjectExpression")
+            write_list(tree, source, mut out, "properties", properties)
+        }
+        .ObjectPattern(properties) => {
+            open_node(source, mut out, node, "ObjectPattern")
+            write_list(tree, source, mut out, "properties", properties)
+        }
+        .Property { key, value, kind, computed, shorthand } => {
+            open_node(source, mut out, node, "Property")
+            out.flag("method", kind == .Method)
+            out.flag("shorthand", shorthand)
+            out.flag("computed", computed)
+            write_child(tree, source, mut out, "key", key)
+            write_child(tree, source, mut out, "value", value)
+            out.word("kind", match kind {
+                .Get => "get"
+                .Set => "set"
+                _ => "init"
+            })
+        }
+        .SpreadElement(argument) => {
+            open_node(source, mut out, node, "SpreadElement")
+            write_child(tree, source, mut out, "argument", argument)
+        }
+        .RestElement(argument) => {
+            open_node(source, mut out, node, "RestElement")
+            write_child(tree, source, mut out, "argument", argument)
+        }
+        .AssignmentPattern { left, right } => {
+            open_node(source, mut out, node, "AssignmentPattern")
+            write_child(tree, source, mut out, "left", left)
+            write_child(tree, source, mut out, "right", right)
+        }
+        .UnaryExpression { operator, argument } => {
+            open_node(source, mut out, node, "UnaryExpression")
+            out.word("operator", operator.text())
+            out.flag("prefix", true)
+            write_child(tree, source, mut out, "argument", argument)
+        }
+        .UpdateExpression { operator, prefix, argument } => {
+            open_node(source, mut out, node, "UpdateExpression")
+            out.word("operator", operator.text())
+            out.flag("prefix", prefix)
+            write_child(tree, source, mut out, "argument", argument)
+        }
+        .AssignmentExpression { operator, left, right } => {
+            open_node(source, mut out, node, "AssignmentExpression")
+            out.word("operator", operator.text())
+            write_child(tree, source, mut out, "left", left)
+            write_child(tree, source, mut out, "right", right)
+        }
+        .ConditionalExpression { condition, consequent, alternate } => {
+            open_node(source, mut out, node, "ConditionalExpression")
+            write_child(tree, source, mut out, "test", condition)
+            write_child(tree, source, mut out, "consequent", consequent)
+            write_child(tree, source, mut out, "alternate", alternate)
+        }
+        .NewExpression { callee, arguments } => {
+            open_node(source, mut out, node, "NewExpression")
+            write_child(tree, source, mut out, "callee", callee)
+            write_list(tree, source, mut out, "arguments", arguments)
+        }
+        .ChainExpression(expression) => {
+            open_node(source, mut out, node, "ChainExpression")
+            write_child(tree, source, mut out, "expression", expression)
+        }
+        .SequenceExpression(expressions) => {
+            open_node(source, mut out, node, "SequenceExpression")
+            write_list(tree, source, mut out, "expressions", expressions)
+        }
+        .YieldExpression { argument, delegate } => {
+            open_node(source, mut out, node, "YieldExpression")
+            out.flag("delegate", delegate)
+            write_optional(tree, source, mut out, "argument", argument)
+        }
+        .AwaitExpression(argument) => {
+            open_node(source, mut out, node, "AwaitExpression")
+            write_child(tree, source, mut out, "argument", argument)
+        }
+        .TemplateLiteral { quasis, expressions } => {
+            open_node(source, mut out, node, "TemplateLiteral")
+            write_list(tree, source, mut out, "expressions", expressions)
+            write_list(tree, source, mut out, "quasis", quasis)
+        }
+        .MetaProperty { meta, property } => {
+            open_node(source, mut out, node, "MetaProperty")
+            write_child(tree, source, mut out, "meta", meta)
+            write_child(tree, source, mut out, "property", property)
+        }
+        .ImportExpression { source: module, options, phase } => {
+            open_node(source, mut out, node, "ImportExpression")
+            write_phase(mut out, phase)
+            write_child(tree, source, mut out, "source", module)
+            write_optional(tree, source, mut out, "options", options)
+        }
+        _ => {}
+    }
+    out.close()
+}
+
+priv fn write_class(tree: Tree, source: [u8], mut out: Output, node: Node) {
+    match node.data {
+        .ClassDeclaration(class) => {
+            open_node(source, mut out, node, "ClassDeclaration")
+            write_class_parts(tree, source, mut out, class)
+        }
+        .ClassExpression(class) => {
+            open_node(source, mut out, node, "ClassExpression")
+            write_class_parts(tree, source, mut out, class)
+        }
+        .ClassBody(body) => {
+            open_node(source, mut out, node, "ClassBody")
+            write_list(tree, source, mut out, "body", body)
+        }
+        .MethodDefinition { key, value, decorators, kind, computed, is_static } => {
+            open_node(source, mut out, node, "MethodDefinition")
+            out.flag("static", is_static)
+            out.flag("computed", computed)
+            write_child(tree, source, mut out, "key", key)
+            out.word("kind", match kind {
+                .Constructor => "constructor"
+                .Method => "method"
+                .Get => "get"
+                .Set => "set"
+            })
+            write_child(tree, source, mut out, "value", value)
+            write_decorators(tree, source, mut out, decorators)
+        }
+        .PropertyDefinition(field) => {
+            open_node(source, mut out, node, "PropertyDefinition")
+            write_field(tree, source, mut out, field)
+        }
+        .AccessorProperty(field) => {
+            open_node(source, mut out, node, "AccessorProperty")
+            write_field(tree, source, mut out, field)
+        }
+        .StaticBlock(body) => {
+            open_node(source, mut out, node, "StaticBlock")
+            write_list(tree, source, mut out, "body", body)
+        }
+        .Decorator(expression) => {
+            open_node(source, mut out, node, "Decorator")
+            write_child(tree, source, mut out, "expression", expression)
+        }
+        _ => {}
+    }
+    out.close()
+}
+
+priv fn write_class_parts(tree: Tree, source: [u8], mut out: Output, class: Class) {
+    write_optional(tree, source, mut out, "id", class.name)
+    write_optional(tree, source, mut out, "superClass", class.super_class)
+    write_child(tree, source, mut out, "body", class.body)
+    write_decorators(tree, source, mut out, class.decorators)
+}
+
+priv fn write_field(tree: Tree, source: [u8], mut out: Output, field: Field) {
+    out.flag("static", field.is_static)
+    out.flag("computed", field.computed)
+    write_child(tree, source, mut out, "key", field.key)
+    write_optional(tree, source, mut out, "value", field.value)
+    write_decorators(tree, source, mut out, field.decorators)
+}
+
+priv fn write_module_item(tree: Tree, source: [u8], mut out: Output, node: Node) {
+    match node.data {
+        .ImportDeclaration { specifiers, source: module, attributes, phase } => {
+            open_node(source, mut out, node, "ImportDeclaration")
+            write_phase(mut out, phase)
+            write_list(tree, source, mut out, "specifiers", specifiers)
+            write_child(tree, source, mut out, "source", module)
+            write_list(tree, source, mut out, "attributes", attributes)
+        }
+        .ImportSpecifier { imported, local } => {
+            open_node(source, mut out, node, "ImportSpecifier")
+            write_child(tree, source, mut out, "imported", imported)
+            write_child(tree, source, mut out, "local", local)
+        }
+        .ImportDefaultSpecifier(local) => {
+            open_node(source, mut out, node, "ImportDefaultSpecifier")
+            write_child(tree, source, mut out, "local", local)
+        }
+        .ImportNamespaceSpecifier(local) => {
+            open_node(source, mut out, node, "ImportNamespaceSpecifier")
+            write_child(tree, source, mut out, "local", local)
+        }
+        .ImportAttribute { key, value } => {
+            open_node(source, mut out, node, "ImportAttribute")
+            write_child(tree, source, mut out, "key", key)
+            write_child(tree, source, mut out, "value", value)
+        }
+        .ExportNamedDeclaration { declaration, specifiers, source: module, attributes } => {
+            open_node(source, mut out, node, "ExportNamedDeclaration")
+            write_optional(tree, source, mut out, "declaration", declaration)
+            write_list(tree, source, mut out, "specifiers", specifiers)
+            write_optional(tree, source, mut out, "source", module)
+            write_list(tree, source, mut out, "attributes", attributes)
+        }
+        .ExportSpecifier { local, exported } => {
+            open_node(source, mut out, node, "ExportSpecifier")
+            write_child(tree, source, mut out, "local", local)
+            write_child(tree, source, mut out, "exported", exported)
+        }
+        .ExportDefaultDeclaration(declaration) => {
+            open_node(source, mut out, node, "ExportDefaultDeclaration")
+            write_child(tree, source, mut out, "declaration", declaration)
+        }
+        .ExportAllDeclaration { exported, source: module, attributes } => {
+            open_node(source, mut out, node, "ExportAllDeclaration")
+            write_optional(tree, source, mut out, "exported", exported)
+            write_child(tree, source, mut out, "source", module)
+            write_list(tree, source, mut out, "attributes", attributes)
+        }
+        _ => {}
+    }
+    out.close()
+}
+
+priv fn bigint_text(literal: [u8]) -> str {
+    let bits: u64 = match byte_at(literal, 1) | 32 {
+        'x' => 4
+        'o' => 3
+        'b' => 1
+        _ => return std.text.from_utf8_lossy(literal).clone()
+    }
+    let limbs: Vec<u64> = [0]
+    for i in 2..literal.len() {
+        let carry = (hex_value(literal[i]) ?? 0).to_u64()
+        for at in 0..limbs.len() {
+            let value = (limbs[at] << bits) + carry
+            limbs[at] = value % LIMB
+            carry = value / LIMB
+        }
+        if carry > 0 { limbs.push(carry) }
+    }
+    let last = limbs.len() - 1
+    let out = "${limbs[last]}"
+    for i in 1..limbs.len() {
+        let digits = "${limbs[last - i]}"
+        for _ in digits.len()..LIMB_DIGITS { out.push("0") }
+        out.push(digits)
+    }
+    move out
+}
+
+priv fn number_text(value: f64) -> str {
+    if value < LARGEST_EXACT_INTEGER && value == value.floor() { return "${value.to_u64()}" }
+    if value.is_infinite() { return "null" }
+    let shortest = "$value"
+    let digits = ""
+    let point: i64 = 0
+    let exponent: i64 = 0
+    let has_point = false
+    for i in 0..shortest.len() {
+        let c = shortest.byte(i)
+        if c == 'e' {
+            exponent = std.num.parse_i64(shortest[i + 1..]) ?? 0
+            break
+        }
+        if c == '.' {
+            has_point = true
+            continue
+        }
+        if !has_point { point += 1 }
+        if c == '0' && digits.is_empty() {
+            point -= 1
+        } else {
+            digits.push(shortest[i..i + 1])
+        }
+    }
+    let kept = digits.len()
+    while kept > 1 && digits.byte(kept - 1) == '0' { kept -= 1 }
+    place_point(digits[..kept], point + exponent)
+}
+
+priv fn place_point(digits: str, point: i64) -> str {
+    let count = digits.len().to_i64()
+    if point > PLAIN_NUMBER_END || point <= PLAIN_FRACTION_START {
+        let fraction = if count > 1 { ".${digits[1..]}" } else { "" }
+        let sign = if point > 0 { "+" } else { "-" }
+        let exponent = if point > 0 { point - 1 } else { 1 - point }
+        return "${digits[..1]}${fraction}e$sign$exponent"
+    }
+    if point >= count { return "$digits${zeros(point - count)}" }
+    if point > 0 { return "${digits[..point.to_u64()]}.${digits[point.to_u64()..]}" }
+    "0.${zeros(-point)}$digits"
+}
+
+priv fn zeros(count: i64) -> str {
+    let out = ""
+    for _ in 0..count { out.push("0") }
+    move out
+}

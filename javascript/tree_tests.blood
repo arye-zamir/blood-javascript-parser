@@ -1,0 +1,113 @@
+// What a tree holds and how it is written. See docs/development.md.
+namespace javascript
+
+priv const SAMPLE: str = """
+    import a, { b as c } from "d" with { type: "json" }
+    export default async function* f({ g, ...h } = {}, [i, , j = 1]) {
+        label: for await (const k of l) { if (!k) continue label; else yield* k?.m[n](...o) }
+        try { throw new p`q$${r}s` } catch { } finally { switch (t) { case 1: default: } }
+    }
+    export class u extends (v, w) { static #x = /y/gu; get z() { return super.z } static { } }
+    """
+
+priv fn estree(source: str, goal: Goal = .Script) -> str fails { SyntaxError } {
+    parse(source, Options { goal })?.to_estree(source)
+}
+
+priv fn first_value(source: str) -> str fails { SyntaxError } {
+    let json = estree(source)?
+    let from = (json.find("\"value\":") catch { NotFound => 0 }) + 8
+    let to = json.find(",\"raw\"") catch { NotFound => json.len() }
+    json[from..to].clone()
+}
+
+test "each node has one parent and follows its children" {
+    let tree = parse(SAMPLE)?
+    let parents: Vec<u32> = Vec.filled(tree.nodes().len(), 0)
+    for index in 0..tree.nodes().len() {
+        tree.for_each_child(tree.id_at(index)) { child =>
+            assert child.index() < index
+            parents[child.index()] += 1
+        }
+    }
+    let root = tree.root().index()
+    for index in 0..parents.len() { assert parents[index] == (if index == root { 0 } else { 1 }) }
+}
+
+test "children come in source order" {
+    let source = "if (a) b; else c"
+    let tree = parse(source)?
+    let .Program { body, .. } = tree.data(tree.root()) else { return }
+    let starts: Vec<u32> = []
+    tree.for_each_child(tree.items(body)[0]) { child => starts.push(tree.node(child).start) }
+    assert starts == [4, 7, 15]
+}
+
+test "names are shared and strings are decoded" {
+    let tree = parse("a; a; '\\x61'")?
+    let names: Vec<Name> = []
+    for node in tree.nodes() {
+        match node.data {
+            .Identifier(name) | .StringLiteral(name) => names.push(name)
+            _ => {}
+        }
+    }
+    assert names.len() == 3
+    assert names[0] == names[1] && names[1] == names[2]
+    assert tree.text(names[0]) == "a"
+}
+
+test "comments are kept with their kind" {
+    let tree = parse("#!/bin/node\n// a\n/* b */ c", Options { goal: .Script })?
+    let kinds: Vec<CommentKind> = []
+    for comment in tree.comments() { kinds.push(comment.kind) }
+    assert kinds == [.Hashbang, .Line, .Block]
+    assert tree.comments()[2] == Comment { start: 17, end: 24, kind: .Block }
+}
+
+test "a program is written as ESTree" {
+    let name = "{\"type\":\"Identifier\",\"start\":0,\"end\":1,\"name\":\"a\"}"
+    let statement = "{\"type\":\"ExpressionStatement\",\"start\":0,\"end\":2,\"expression\":$name}"
+    let program = "{\"type\":\"Program\",\"start\":0,\"end\":2,\"body\":[$statement],\"sourceType\":\"script\"}"
+    assert estree("a;")? == program
+}
+
+test "numbers are written as JavaScript prints them" {
+    assert first_value("0")? == "0"
+    assert first_value("1.50")? == "1.5"
+    assert first_value("0x1F")? == "31"
+    assert first_value("017")? == "15"
+    assert first_value(".1e-5")? == "0.000001"
+    assert first_value("1e-7")? == "1e-7"
+    assert first_value("1.25e-9")? == "1.25e-9"
+    assert first_value("123456789012345680000")? == "123456789012345680000"
+    assert first_value("1e21")? == "1e+21"
+    assert first_value("1.5e300")? == "1.5e+300"
+    assert first_value("9007199254740993")? == "9007199254740992"
+    assert first_value("5e-324")? == "5e-324"
+    assert first_value("1e999")? == "null"
+}
+
+test "strings are escaped as JSON" {
+    assert first_value("'\\n\\0\"\\\\'")? == "\"\\n\\u0000\\\"\\\\\""
+    assert first_value("'\\uD83D\\uDE00'")? == "\"😀\""
+    assert first_value("'\\uD83D'")? == "\"\\ud83d\""
+}
+
+test "big integers are written in decimal" {
+    assert estree("0xFFFFFFFFFFFFFFFFFFn")?.contains("\"bigint\":\"4722366482869645213695\"")
+    assert estree("1_000n")?.contains("\"bigint\":\"1000\"")
+}
+
+test "offsets count UTF-16 units" {
+    let long = ""
+    for _ in 0..300 { long.push("é𝒳") }
+    let json = estree("'$long'; a")?
+    assert json.contains("\"start\":904,\"end\":905,\"name\":\"a\"")
+}
+
+test "templates and directives keep their source text" {
+    assert estree("`a\r\nb`")?.contains("\"value\":{\"raw\":\"a\\nb\",\"cooked\":\"a\\nb\"}")
+    assert estree("tag`\\u`")?.contains("\"value\":{\"raw\":\"\\\\u\",\"cooked\":null}")
+    assert estree("'use\\x20strict'")?.contains("\"directive\":\"use\\\\x20strict\"")
+}

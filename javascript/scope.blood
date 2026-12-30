@@ -1,0 +1,207 @@
+// Scopes, declarations, private names, labels and exports. See docs/design.md.
+namespace javascript
+
+priv const LEXICAL: u8 = 1
+priv const VARIABLE: u8 = 2
+priv const SLOPPY_FUNCTION: u8 = 4
+priv const SIMPLE_CATCH: u8 = 8
+
+priv const PRIVATE_MEMBER: u8 = 1
+priv const PRIVATE_GET: u8 = 2
+priv const PRIVATE_SET: u8 = 4
+priv const PRIVATE_STATIC_GET: u8 = 8
+priv const PRIVATE_STATIC_SET: u8 = 16
+
+@derive(Copy, Eq)
+@repr(u8)
+priv enum ScopeKind { Module, Script, Function, StaticBlock, Block, Switch }
+
+@derive(Copy)
+priv struct Scope { kind: ScopeKind, first: u64, function_depth: u32 }
+
+@derive(Copy)
+priv struct Binding { name: Name, depth: u32, kinds: u8, previous: u32 }
+
+@derive(Copy)
+priv struct NameUse { name: Name, at: u32 }
+
+priv struct Bindings { records: Vec<Binding>, heads: Vec<u32> }
+
+priv fn new_bindings() -> Bindings { Bindings { records: [], heads: [] } }
+
+@inline
+priv fn Bindings.head(b: Bindings, name: Name) -> u32 {
+    if name.raw < b.heads.len() { b.heads[name.raw] } else { NOWHERE }
+}
+
+priv fn Bindings.set_head(mut b: Bindings, name: Name, head: u32) {
+    if name.raw >= b.heads.len() {
+        let missing = std.num.max(name.raw.to_u64() + 1, b.heads.len() * 2) - b.heads.len()
+        for _ in 0..missing { b.heads.push(NOWHERE) }
+    }
+    b.heads[name.raw] = head
+}
+
+priv fn Bindings.kinds_at(b: Bindings, name: Name, depth: u32) -> u8 {
+    let head = b.head(name)
+    if head != NOWHERE && b.records[head].depth == depth { b.records[head].kinds } else { 0 }
+}
+
+priv fn Bindings.add(mut b: Bindings, name: Name, depth: u32, kinds: u8) {
+    let head = b.head(name)
+    if head != NOWHERE && b.records[head].depth == depth {
+        b.records[head].kinds |= kinds
+        return
+    }
+    b.set_head(name, b.records.len().to_u32())
+    b.records.push(Binding { name, depth, kinds, previous: head })
+}
+
+priv fn Bindings.drop_from(mut b: Bindings, first: u64) {
+    for i in first..b.records.len() {
+        let binding = b.records[i]
+        b.heads[binding.name.raw] = binding.previous
+    }
+    b.records.truncate(first)
+}
+
+priv fn Bindings.hoist_from(mut b: Bindings, first: u64) {
+    let kept = first
+    for i in first..b.records.len() {
+        let binding = b.records[i]
+        let outer = binding.depth - 1
+        b.heads[binding.name.raw] = binding.previous
+        if binding.kinds & VARIABLE == 0 { continue }
+        let previous = binding.previous
+        if previous != NOWHERE && b.records[previous].depth == outer {
+            b.records[previous].kinds |= VARIABLE
+            continue
+        }
+        b.records[kept] = Binding { name: binding.name, depth: outer, kinds: VARIABLE, previous }
+        b.heads[binding.name.raw] = kept.to_u32()
+        kept += 1
+    }
+    b.records.truncate(kept)
+}
+
+@inline
+priv fn is_function_scope(kind: ScopeKind) -> bool { kind != .Block && kind != .Switch }
+
+@inline
+priv fn scope_depth(p: Parser) -> u32 { p.scopes.len().to_u32() }
+
+@inline
+priv fn current_scope(p: Parser) -> Scope { p.scopes[p.scopes.len() - 1] }
+
+priv fn enter_scope(mut p: Parser, kind: ScopeKind) {
+    let depth = scope_depth(p) + 1
+    let function_depth = if is_function_scope(kind) { depth } else { current_scope(p).function_depth }
+    p.scopes.push(Scope { kind, first: p.bindings.records.len(), function_depth })
+}
+
+priv fn exit_scope(mut p: Parser) {
+    let scope = current_scope(p)
+    p.scopes.truncate(p.scopes.len() - 1)
+    if is_function_scope(scope.kind) {
+        p.bindings.drop_from(scope.first)
+    } else {
+        p.bindings.hoist_from(scope.first)
+    }
+}
+
+priv fn declare(mut p: Parser, name: Name, kind: u8, at: u32) fails { SyntaxError } {
+    let conflicts = match kind {
+        VARIABLE => variable_conflicts(p, name)
+        SLOPPY_FUNCTION => p.bindings.kinds_at(name, scope_depth(p)) & (LEXICAL | VARIABLE | SIMPLE_CATCH) != 0
+        SIMPLE_CATCH => false
+        _ => is_declared_here(p, name)
+    }
+    if conflicts { fail error_at(.Redeclaration, at) }
+    bind(mut p, name, kind)
+}
+
+priv fn is_declared_here(p: Parser, name: Name) -> bool { p.bindings.kinds_at(name, scope_depth(p)) != 0 }
+
+priv fn bind(mut p: Parser, name: Name, kind: u8) { p.bindings.add(name, scope_depth(p), kind) }
+
+priv fn variable_conflicts(p: Parser, name: Name) -> bool {
+    let function_depth = current_scope(p).function_depth
+    let at = p.bindings.head(name)
+    while at != NOWHERE {
+        let binding = p.bindings.records[at]
+        if binding.depth < function_depth { return false }
+        if binding.kinds & (LEXICAL | SLOPPY_FUNCTION) != 0 { return true }
+        at = binding.previous
+    }
+    false
+}
+
+priv fn function_binding(p: Parser, is_plain: bool) -> u8 {
+    match current_scope(p).kind {
+        .Script | .Function | .StaticBlock => VARIABLE
+        _ => if p.context.strict || !is_plain { LEXICAL } else { SLOPPY_FUNCTION }
+    }
+}
+
+priv fn using_is_allowed(p: Parser) -> bool {
+    let kind = current_scope(p).kind
+    kind != .Switch && kind != .Script
+}
+
+priv fn enter_class(mut p: Parser) -> u64 {
+    p.class_depth += 1
+    p.private_uses.len()
+}
+
+priv fn exit_class(mut p: Parser, first_use: u64, first_name: u64) fails { SyntaxError } {
+    let kept = first_use
+    for i in first_use..p.private_uses.len() {
+        let use_ = p.private_uses[i]
+        if p.private_names.kinds_at(use_.name, p.class_depth) != 0 { continue }
+        if p.class_depth == 1 { fail error_at(.UnknownPrivateName, use_.at) }
+        p.private_uses[kept] = use_
+        kept += 1
+    }
+    p.private_uses.truncate(kept)
+    p.private_names.drop_from(first_name)
+    p.class_depth -= 1
+}
+
+priv fn declare_private(mut p: Parser, name: Name, kind: u8, at: u32) fails { SyntaxError } {
+    let known = p.private_names.kinds_at(name, p.class_depth)
+    let is_pair = match kind {
+        PRIVATE_GET => known == PRIVATE_SET
+        PRIVATE_SET => known == PRIVATE_GET
+        PRIVATE_STATIC_GET => known == PRIVATE_STATIC_SET
+        PRIVATE_STATIC_SET => known == PRIVATE_STATIC_GET
+        _ => false
+    }
+    if known != 0 && !is_pair { fail error_at(.DuplicatePrivateName, at) }
+    p.private_names.add(name, p.class_depth, kind)
+}
+
+priv fn private_kind(kind: MethodKind, is_static: bool) -> u8 {
+    match kind {
+        .Get => if is_static { PRIVATE_STATIC_GET } else { PRIVATE_GET }
+        .Set => if is_static { PRIVATE_STATIC_SET } else { PRIVATE_SET }
+        _ => PRIVATE_MEMBER
+    }
+}
+
+priv fn use_private(mut p: Parser, name: Name, at: u32) fails { SyntaxError } {
+    if p.class_depth == 0 { fail error_at(.UnknownPrivateName, at) }
+    p.private_uses.push(NameUse { name, at })
+}
+
+priv fn export_name(mut p: Parser, name: Name, at: u32) fails { SyntaxError } {
+    let raw = name.raw.to_u64()
+    extend_to(mut p.exported_marks, raw)
+    if p.exported_marks[raw] { fail error_at(.DuplicateExport, at) }
+    p.exported_marks[raw] = true
+}
+
+priv fn check_local_exports(p: Parser) fails { SyntaxError } {
+    for use_ in p.local_exports {
+        if !is_declared_here(p, use_.name) { fail error_at(.UnknownExport, use_.at) }
+    }
+}

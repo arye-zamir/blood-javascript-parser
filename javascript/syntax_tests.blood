@@ -1,0 +1,124 @@
+// Which programs are accepted, and what is reported about the others. See docs/development.md.
+namespace javascript
+
+priv struct Refusal { source: str, reason: Reason, at: u32 }
+
+priv fn refusal(source: str, goal: Goal) -> Option<SyntaxError> {
+    match try parse(source, Options { goal }) {
+        .Ok(_) => .None
+        .Err(error) => .Some(error)
+    }
+}
+
+priv fn expect_refusals(cases: [Refusal], goal: Goal) needs { std.test.Asserts } {
+    for i in 0..cases.len() {
+        let expected = SyntaxError { reason: cases[i].reason, at: cases[i].at }
+        std.test.assert_eq(cases[i].source, refusal(cases[i].source, goal), .Some(expected))
+    }
+}
+
+priv fn expect_accepted(sources: [str], goal: Goal) needs { std.test.Asserts } {
+    for source in sources { std.test.assert_eq(source, refusal(source, goal), .None) }
+}
+
+test "scripts are refused with a reason and a place" {
+    let cases: Vec<Refusal> = [
+        Refusal { source: "a b", reason: .UnexpectedToken, at: 2 },
+        Refusal { source: "(a", reason: .UnexpectedEnd, at: 2 },
+        Refusal { source: "a = 1 \u{1}", reason: .UnexpectedCharacter, at: 6 },
+        Refusal { source: "\"abc", reason: .UnterminatedString, at: 0 },
+        Refusal { source: "`abc", reason: .UnterminatedTemplate, at: 0 },
+        Refusal { source: "/* abc", reason: .UnterminatedComment, at: 0 },
+        Refusal { source: "a = /abc", reason: .UnterminatedRegExp, at: 4 },
+        Refusal { source: "3in []", reason: .InvalidNumber, at: 0 },
+        Refusal { source: "/(/", reason: .InvalidRegExp, at: 2 },
+        Refusal { source: "/a/gg", reason: .InvalidRegExpFlags, at: 4 },
+        Refusal { source: "1 = 2", reason: .InvalidAssignmentTarget, at: 0 },
+        Refusal { source: "({a = 1})", reason: .ShorthandInitializer, at: 4 },
+        Refusal { source: "a ?? b || c", reason: .MixedCoalesce, at: 7 },
+        Refusal { source: "-a ** b", reason: .UnaryBeforeExponent, at: 3 },
+        Refusal { source: "let a; let a", reason: .Redeclaration, at: 11 },
+        Refusal { source: "const a", reason: .MissingInitializer, at: 7 },
+        Refusal { source: "return", reason: .ReturnOutsideFunction, at: 0 },
+        Refusal { source: "break", reason: .InvalidBreak, at: 0 },
+        Refusal { source: "try {}", reason: .MissingCatch, at: 0 },
+        Refusal { source: "import a from 'a'", reason: .ModuleOnly, at: 0 },
+        Refusal { source: "class A { #a; #a }", reason: .DuplicatePrivateName, at: 14 },
+        Refusal { source: "class A { b() { this.#a } }", reason: .UnknownPrivateName, at: 21 },
+    ]
+    expect_refusals(cases, .Script)
+}
+
+test "modules are strict and check their exports" {
+    let cases: Vec<Refusal> = [
+        Refusal { source: "with (a) {}", reason: .WithInStrict, at: 0 },
+        Refusal { source: "010", reason: .LegacyOctal, at: 0 },
+        Refusal { source: "delete a", reason: .DeleteIdentifier, at: 7 },
+        Refusal { source: "await = 1", reason: .UnexpectedToken, at: 6 },
+        Refusal { source: "export { a }", reason: .UnknownExport, at: 9 },
+        Refusal { source: "let a; export { a, a }", reason: .DuplicateExport, at: 19 },
+        Refusal { source: "import a from 'a' with { b: '', b: '' }", reason: .DuplicateAttribute, at: 32 },
+    ]
+    expect_refusals(cases, .Module)
+}
+
+test "sloppy scripts keep their old freedoms" {
+    let sources: [str; 9] = [
+        "with (a) b", "010 + 08", "delete a", "await = 1", "yield = 1", "var let = 1", "if (a) function f() {}",
+        "a: b: for (;;) continue b", "<!-- html\n--> html\na",
+    ]
+    expect_accepted(sources, .Script)
+}
+
+test "modules may await and import at the top level" {
+    let sources: [str; 7] = [
+        "await a", "for await (a of b) ;", "import a, { b as c } from 'd' with { type: 'json' }", "import.meta.url",
+        "export * as 'any name' from 'a'", "export default class {}", "await using a = b",
+    ]
+    expect_accepted(sources, .Module)
+}
+
+test "newer syntax is known" {
+    let sources: [str; 10] = [
+        "a?.b?.[c]?.(d)", "a ||= b &&= c ??= d", "1_000n", "class A { static { this.a = #b in a } #b }",
+        "/(?<a>b)|(?<a>c)/v", "/(?i:a)/", "@a @b.c() class D { @e accessor f }", "import.defer('a')", "import.source('a')",
+        "{ using a = b }",
+    ]
+    expect_accepted(sources, .Script)
+}
+
+test "CommonJS wraps the program in a function" {
+    expect_accepted(["return", "new.target", "await = 1"], .CommonJs)
+    expect_refusals([Refusal { source: "import a from 'a'", reason: .ModuleOnly, at: 0 }], .CommonJs)
+}
+
+test "nesting stops at the limit" {
+    let deep = ""
+    for _ in 0..5000 { deep.push("(") }
+    let error = refusal(deep, .Script)
+    assert error is .Some(found) && found.reason == .TooDeep
+    let shallow = try parse("((a))", Options { goal: .Script, max_depth: 3 })
+    assert shallow is .Err(limited) && limited.reason == .TooDeep
+}
+
+test "a refusal is rendered with its line and column" {
+    let source = "let a = 1\r\nlet é = \"𝒳\" b"
+    assert refusal(source, .Script) is .Some(error) && error.render(source) == "2:14: unexpected token"
+}
+
+test "positions count lines the way JavaScript does" {
+    let source = "a\nb\r\nc\u{2028}d"
+    assert position_of(source, 0) == Position { line: 1, column: 1 }
+    assert position_of(source, 2) == Position { line: 2, column: 1 }
+    assert position_of(source, 5) == Position { line: 3, column: 1 }
+    assert position_of(source, 9) == Position { line: 4, column: 1 }
+}
+
+test "the word list agrees with the words" {
+    let names = new_names()
+    assert names.len() == WORDS.len()
+    assert std.text.from_utf8_lossy(names.bytes(word(.With))) == "with"
+    assert std.text.from_utf8_lossy(names.bytes(word(.Yield))) == "yield"
+    assert std.text.from_utf8_lossy(names.bytes(word(.Arguments))) == "arguments"
+    assert std.text.from_utf8_lossy(names.bytes(word(.Using))) == "using"
+}

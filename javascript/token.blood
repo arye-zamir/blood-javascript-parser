@@ -1,0 +1,221 @@
+// Tokens and the operators they stand for. See docs/design.md.
+namespace javascript
+
+@derive(Copy, Eq, Ord, Show)
+@repr(u8)
+priv enum Token {
+    End, Name, PrivateName, Number, BigInt, String
+    TemplateFull, TemplateHead, TemplateMiddle, TemplateTail
+    BraceLeft, BraceRight, ParenLeft, ParenRight, BracketLeft, BracketRight
+    Semicolon, Comma, Colon, Dot, Ellipsis, Question, QuestionDot, Arrow, At
+    Assign, AddAssign, SubtractAssign, MultiplyAssign, DivideAssign, RemainderAssign, ExponentAssign
+    ShiftLeftAssign, ShiftRightAssign, ShiftRightUnsignedAssign, BitAndAssign, BitOrAssign, BitXorAssign
+    AndAssign, OrAssign, CoalesceAssign
+    Coalesce, Or, And, BitOr, BitXor, BitAnd
+    Equal, NotEqual, StrictEqual, StrictNotEqual
+    Less, Greater, LessEqual, GreaterEqual
+    ShiftLeft, ShiftRight, ShiftRightUnsigned
+    Plus, Minus, Star, Slash, Percent, StarStar
+    PlusPlus, MinusMinus, Not, BitNot
+    Break, Case, Catch, Class, Const, Continue, Debugger, Default, Delete, Do, Else, Enum
+    Export, Extends, False, Finally, For, Function, If, Import, In, Instanceof, New, Null
+    Return, Super, Switch, This, Throw, True, Try, Typeof, Var, Void, While, With
+}
+
+priv const KEYWORDS: [Token; 36] = [
+    .Break, .Case, .Catch, .Class, .Const, .Continue, .Debugger, .Default, .Delete, .Do, .Else, .Enum,
+    .Export, .Extends, .False, .Finally, .For, .Function, .If, .Import, .In, .Instanceof, .New, .Null,
+    .Return, .Super, .Switch, .This, .Throw, .True, .Try, .Typeof, .Var, .Void, .While, .With,
+]
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum UnaryOperator { Minus, Plus, Not, BitNot, Typeof, Void, Delete }
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum UpdateOperator { Increment, Decrement }
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum BinaryOperator {
+    Equal, NotEqual, StrictEqual, StrictNotEqual
+    Less, Greater, LessEqual, GreaterEqual
+    ShiftLeft, ShiftRight, ShiftRightUnsigned
+    Add, Subtract, Multiply, Divide, Remainder, Exponent
+    BitOr, BitXor, BitAnd, In, Instanceof
+}
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum LogicalOperator { Or, And, Coalesce }
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum AssignmentOperator {
+    Assign, Add, Subtract, Multiply, Divide, Remainder, Exponent
+    ShiftLeft, ShiftRight, ShiftRightUnsigned
+    BitAnd, BitOr, BitXor, And, Or, Coalesce
+}
+
+@derive(Copy, Eq)
+priv enum InfixOperator { Binary(BinaryOperator), Logical(LogicalOperator) }
+
+@derive(Copy)
+priv struct Infix { operator: InfixOperator, precedence: u8 }
+
+pub fn UnaryOperator.text(operator: UnaryOperator) -> str {
+    match operator {
+        .Minus => "-"
+        .Plus => "+"
+        .Not => "!"
+        .BitNot => "~"
+        .Typeof => "typeof"
+        .Void => "void"
+        .Delete => "delete"
+    }
+}
+
+pub fn UpdateOperator.text(operator: UpdateOperator) -> str {
+    match operator {
+        .Increment => "++"
+        .Decrement => "--"
+    }
+}
+
+pub fn BinaryOperator.text(operator: BinaryOperator) -> str {
+    match operator {
+        .Equal => "=="
+        .NotEqual => "!="
+        .StrictEqual => "==="
+        .StrictNotEqual => "!=="
+        .Less => "<"
+        .Greater => ">"
+        .LessEqual => "<="
+        .GreaterEqual => ">="
+        .ShiftLeft => "<<"
+        .ShiftRight => ">>"
+        .ShiftRightUnsigned => ">>>"
+        .Add => "+"
+        .Subtract => "-"
+        .Multiply => "*"
+        .Divide => "/"
+        .Remainder => "%"
+        .Exponent => "**"
+        .BitOr => "|"
+        .BitXor => "^"
+        .BitAnd => "&"
+        .In => "in"
+        .Instanceof => "instanceof"
+    }
+}
+
+pub fn LogicalOperator.text(operator: LogicalOperator) -> str {
+    match operator {
+        .Or => "||"
+        .And => "&&"
+        .Coalesce => "??"
+    }
+}
+
+pub fn AssignmentOperator.text(operator: AssignmentOperator) -> str {
+    match operator {
+        .Assign => "="
+        .Add => "+="
+        .Subtract => "-="
+        .Multiply => "*="
+        .Divide => "/="
+        .Remainder => "%="
+        .Exponent => "**="
+        .ShiftLeft => "<<="
+        .ShiftRight => ">>="
+        .ShiftRightUnsigned => ">>>="
+        .BitAnd => "&="
+        .BitOr => "|="
+        .BitXor => "^="
+        .And => "&&="
+        .Or => "||="
+        .Coalesce => "??="
+    }
+}
+
+priv fn binary(operator: BinaryOperator, precedence: u8) -> Option<Infix> {
+    .Some(Infix { operator: .Binary(operator), precedence })
+}
+
+priv fn logical(operator: LogicalOperator, precedence: u8) -> Option<Infix> {
+    .Some(Infix { operator: .Logical(operator), precedence })
+}
+
+priv fn infix(token: Token) -> Option<Infix> {
+    match token {
+        .Coalesce => logical(.Coalesce, 1)
+        .Or => logical(.Or, 1)
+        .And => logical(.And, 2)
+        .BitOr => binary(.BitOr, 3)
+        .BitXor => binary(.BitXor, 4)
+        .BitAnd => binary(.BitAnd, 5)
+        .Equal => binary(.Equal, 6)
+        .NotEqual => binary(.NotEqual, 6)
+        .StrictEqual => binary(.StrictEqual, 6)
+        .StrictNotEqual => binary(.StrictNotEqual, 6)
+        .Less => binary(.Less, 7)
+        .Greater => binary(.Greater, 7)
+        .LessEqual => binary(.LessEqual, 7)
+        .GreaterEqual => binary(.GreaterEqual, 7)
+        .Instanceof => binary(.Instanceof, 7)
+        .In => binary(.In, 7)
+        .ShiftLeft => binary(.ShiftLeft, 8)
+        .ShiftRight => binary(.ShiftRight, 8)
+        .ShiftRightUnsigned => binary(.ShiftRightUnsigned, 8)
+        .Plus => binary(.Add, 9)
+        .Minus => binary(.Subtract, 9)
+        .Star => binary(.Multiply, 10)
+        .Slash => binary(.Divide, 10)
+        .Percent => binary(.Remainder, 10)
+        _ => .None
+    }
+}
+
+priv fn assignment_operator(token: Token) -> Option<AssignmentOperator> {
+    match token {
+        .Assign => .Some(.Assign)
+        .AddAssign => .Some(.Add)
+        .SubtractAssign => .Some(.Subtract)
+        .MultiplyAssign => .Some(.Multiply)
+        .DivideAssign => .Some(.Divide)
+        .RemainderAssign => .Some(.Remainder)
+        .ExponentAssign => .Some(.Exponent)
+        .ShiftLeftAssign => .Some(.ShiftLeft)
+        .ShiftRightAssign => .Some(.ShiftRight)
+        .ShiftRightUnsignedAssign => .Some(.ShiftRightUnsigned)
+        .BitAndAssign => .Some(.BitAnd)
+        .BitOrAssign => .Some(.BitOr)
+        .BitXorAssign => .Some(.BitXor)
+        .AndAssign => .Some(.And)
+        .OrAssign => .Some(.Or)
+        .CoalesceAssign => .Some(.Coalesce)
+        _ => .None
+    }
+}
+
+priv fn unary_operator(token: Token) -> Option<UnaryOperator> {
+    match token {
+        .Minus => .Some(.Minus)
+        .Plus => .Some(.Plus)
+        .Not => .Some(.Not)
+        .BitNot => .Some(.BitNot)
+        .Typeof => .Some(.Typeof)
+        .Void => .Some(.Void)
+        .Delete => .Some(.Delete)
+        _ => .None
+    }
+}
+
+priv fn update_operator(token: Token) -> Option<UpdateOperator> {
+    match token {
+        .PlusPlus => .Some(.Increment)
+        .MinusMinus => .Some(.Decrement)
+        _ => .None
+    }
+}

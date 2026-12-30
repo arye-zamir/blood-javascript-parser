@@ -1,0 +1,123 @@
+// Interned text: identifiers, string values and the words the grammar knows. See docs/design.md.
+namespace javascript
+
+priv const HASH_SEED: u64 = 0
+priv const FREE_SLOT: u32 = 0
+priv const INITIAL_SLOTS: u64 = 512
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Name { priv raw: u32 }
+
+@derive(Copy, Eq, Show, std.EnumTag)
+@repr(u8)
+priv enum Word {
+    Break, Case, Catch, Class, Const, Continue, Debugger, Default, Delete, Do, Else, Enum
+    Export, Extends, False, Finally, For, Function, If, Import, In, Instanceof, New, Null
+    Return, Super, Switch, This, Throw, True, Try, Typeof, Var, Void, While, With
+    Implements, Interface, Let, Package, Private, Protected, Public, Static, Yield
+    Eval, Arguments
+    Await, Accessor, As, Async, Constructor, Defer, From, Get, Meta, Of, Proto, Prototype
+    Set, Source, Target, Using
+}
+
+priv const WORDS: [str; 63] = [
+    "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum",
+    "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null",
+    "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with",
+    "implements", "interface", "let", "package", "private", "protected", "public", "static", "yield",
+    "eval", "arguments",
+    "await", "accessor", "as", "async", "constructor", "defer", "from", "get", "meta", "of", "__proto__", "prototype",
+    "set", "source", "target", "using",
+]
+
+@derive(Copy)
+priv struct TextSpan { from: u64, to: u64 }
+
+pub struct Names {
+    priv text: std.bytes.Bytes
+    priv spans: Vec<TextSpan>
+    priv hashes: Vec<u32>
+    priv slots: Vec<u32>
+}
+
+@inline
+priv fn word(w: Word) -> Name { Name { raw: w.tag().to_u32() } }
+
+@inline
+priv fn is_keyword(name: Name) -> bool { name.raw <= word(.With).raw }
+
+@inline
+priv fn is_strict_reserved(name: Name) -> bool { name.raw >= word(.Implements).raw && name.raw <= word(.Yield).raw }
+
+@inline
+priv fn is_strict_unbindable(name: Name) -> bool { name.raw >= word(.Implements).raw && name.raw <= word(.Arguments).raw }
+
+@inline
+priv fn is_eval_or_arguments(name: Name) -> bool { name == word(.Eval) || name == word(.Arguments) }
+
+priv fn new_names() -> Names {
+    let names = Names {
+        text: std.bytes.Bytes.new(),
+        spans: [],
+        hashes: [],
+        slots: Vec.filled(INITIAL_SLOTS, FREE_SLOT),
+    }
+    for known in WORDS {
+        let _ = names.intern(known)
+    }
+    move names
+}
+
+pub fn Names.len(names: Names) -> u64 { names.spans.len() }
+
+pub fn Names.bytes(names: Names, name: Name) -> [u8] {
+    let span = names.spans[name.raw]
+    names.text.view_range(span.from, span.to)
+}
+
+pub fn Names.find(names: Names, text: [u8]) -> Option<Name> {
+    let hash = std.hash.wyhash(text, HASH_SEED).to_u32()
+    let slot = names.slot_for(text, hash)
+    let found = names.slots[slot]
+    if found == FREE_SLOT { .None } else { .Some(Name { raw: found - 1 }) }
+}
+
+priv fn Names.slot_for(names: Names, text: [u8], hash: u32) -> u64 {
+    let mask = names.slots.len() - 1
+    let slot = hash.to_u64() & mask
+    while true {
+        let found = names.slots[slot]
+        if found == FREE_SLOT { return slot }
+        let raw = found - 1
+        if names.hashes[raw] == hash && names.bytes(Name { raw }) == text { return slot }
+        slot = (slot + 1) & mask
+    }
+    slot
+}
+
+pub fn Names.intern(mut names: Names, text: [u8]) -> Name {
+    let hash = std.hash.wyhash(text, HASH_SEED).to_u32()
+    let slot = names.slot_for(text, hash)
+    let found = names.slots[slot]
+    if found != FREE_SLOT { return Name { raw: found - 1 } }
+    let from = names.text.len()
+    names.text.push_bytes(text)
+    names.spans.push(TextSpan { from, to: names.text.len() })
+    names.hashes.push(hash)
+    let raw = (names.spans.len() - 1).to_u32()
+    names.slots[slot] = raw + 1
+    if names.spans.len() * 2 > names.slots.len() { names.grow() }
+    Name { raw }
+}
+
+priv fn Names.grow(mut names: Names) {
+    let size = names.slots.len() * 4
+    let mask = size - 1
+    let slots = Vec.filled(size, FREE_SLOT)
+    for raw in 0..names.hashes.len() {
+        let slot = names.hashes[raw].to_u64() & mask
+        while slots[slot] != FREE_SLOT { slot = (slot + 1) & mask }
+        slots[slot] = raw.to_u32() + 1
+    }
+    names.slots = move slots
+}

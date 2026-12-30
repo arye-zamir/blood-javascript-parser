@@ -1,0 +1,139 @@
+// Walks from a node to its children. See docs/usage.md.
+namespace javascript
+
+pub fn Tree.for_each_child(tree: Tree, id: Id, visit: Id -> () fails E) fails E {
+    match tree.data(id) {
+        .Program { body, .. } | .BlockStatement(body) | .ClassBody(body) | .StaticBlock(body) => visit_list(tree, body, visit)?
+        .ArrayExpression(items) | .ObjectExpression(items) | .SequenceExpression(items) | .ObjectPattern(items) |
+            .ArrayPattern(items) => visit_list(tree, items, visit)?
+        .VariableDeclaration { declarations, .. } => visit_list(tree, declarations, visit)?
+        .Hole | .EmptyStatement | .DebuggerStatement | .Identifier(_) | .PrivateIdentifier(_) | .NullLiteral |
+            .BooleanLiteral(_) | .NumericLiteral(_) | .StringLiteral(_) | .BigIntLiteral(_) | .RegExpLiteral { .. } |
+            .ThisExpression | .Super | .TemplateElement { .. } => {}
+        .ExpressionStatement { expression: only, .. } | .ThrowStatement(only) | .SpreadElement(only) | .RestElement(only) |
+            .UnaryExpression { argument: only, .. } | .UpdateExpression { argument: only, .. } | .AwaitExpression(only) |
+            .ChainExpression(only) | .Decorator(only) | .ImportDefaultSpecifier(only) | .ImportNamespaceSpecifier(only) |
+            .ExportDefaultDeclaration(only) => visit(only)?
+        .ReturnStatement(only) | .BreakStatement(only) | .ContinueStatement(only) | .YieldExpression { argument: only, .. } =>
+            visit_optional(only, visit)?
+        .WithStatement { object: first, body: second } | .LabeledStatement { label: first, body: second } |
+            .WhileStatement { condition: first, body: second } | .DoWhileStatement { body: first, condition: second } |
+            .Property { key: first, value: second, .. } | .BinaryExpression { left: first, right: second, .. } |
+            .LogicalExpression { left: first, right: second, .. } | .AssignmentExpression { left: first, right: second, .. } |
+            .AssignmentPattern { left: first, right: second } | .MemberExpression { object: first, property: second, .. } |
+            .TaggedTemplateExpression { tag: first, quasi: second } | .MetaProperty { meta: first, property: second } |
+            .ImportSpecifier { imported: first, local: second } | .ImportAttribute { key: first, value: second } |
+            .ExportSpecifier { local: first, exported: second } => {
+            visit(first)?
+            visit(second)?
+        }
+        .IfStatement { condition, consequent, alternate } => {
+            visit(condition)?
+            visit(consequent)?
+            visit_optional(alternate, visit)?
+        }
+        .SwitchStatement { discriminant, cases } => {
+            visit(discriminant)?
+            visit_list(tree, cases, visit)?
+        }
+        .SwitchCase { condition, consequent } => {
+            visit_optional(condition, visit)?
+            visit_list(tree, consequent, visit)?
+        }
+        .TryStatement { block, handler, finalizer } => {
+            visit(block)?
+            visit_optional(handler, visit)?
+            visit_optional(finalizer, visit)?
+        }
+        .CatchClause { param, body } => {
+            visit_optional(param, visit)?
+            visit(body)?
+        }
+        .ForStatement { init, condition, update, body } => {
+            visit_optional(init, visit)?
+            visit_optional(condition, visit)?
+            visit_optional(update, visit)?
+            visit(body)?
+        }
+        .ForInStatement { left, right, body } | .ForOfStatement { left, right, body, .. } => {
+            visit(left)?
+            visit(right)?
+            visit(body)?
+        }
+        .VariableDeclarator { target, init } => {
+            visit(target)?
+            visit_optional(init, visit)?
+        }
+        .FunctionDeclaration(function) | .FunctionExpression(function) => {
+            visit_optional(function.name, visit)?
+            visit_list(tree, function.params, visit)?
+            visit(function.body)?
+        }
+        .ArrowFunctionExpression { params, body, .. } => {
+            visit_list(tree, params, visit)?
+            visit(body)?
+        }
+        .ConditionalExpression { condition, consequent, alternate } => {
+            visit(condition)?
+            visit(consequent)?
+            visit(alternate)?
+        }
+        .CallExpression { callee, arguments, .. } | .NewExpression { callee, arguments } => {
+            visit(callee)?
+            visit_list(tree, arguments, visit)?
+        }
+        .TemplateLiteral { quasis, expressions } => {
+            let texts = tree.items(quasis)
+            let values = tree.items(expressions)
+            for i in 0..texts.len() {
+                visit(texts[i])?
+                if i < values.len() { visit(values[i])? }
+            }
+        }
+        .ImportExpression { source, options, .. } => {
+            visit(source)?
+            visit_optional(options, visit)?
+        }
+        .ClassDeclaration(class) | .ClassExpression(class) => {
+            visit_list(tree, class.decorators, visit)?
+            visit_optional(class.name, visit)?
+            visit_optional(class.super_class, visit)?
+            visit(class.body)?
+        }
+        .MethodDefinition { key, value, decorators, .. } => {
+            visit_list(tree, decorators, visit)?
+            visit(key)?
+            visit(value)?
+        }
+        .PropertyDefinition(field) | .AccessorProperty(field) => {
+            visit_list(tree, field.decorators, visit)?
+            visit(field.key)?
+            visit_optional(field.value, visit)?
+        }
+        .ImportDeclaration { specifiers, source, attributes, .. } => {
+            visit_list(tree, specifiers, visit)?
+            visit(source)?
+            visit_list(tree, attributes, visit)?
+        }
+        .ExportNamedDeclaration { declaration, specifiers, source, attributes } => {
+            visit_optional(declaration, visit)?
+            visit_list(tree, specifiers, visit)?
+            visit_optional(source, visit)?
+            visit_list(tree, attributes, visit)?
+        }
+        .ExportAllDeclaration { exported, source, attributes } => {
+            visit_optional(exported, visit)?
+            visit(source)?
+            visit_list(tree, attributes, visit)?
+        }
+    }
+}
+
+priv fn visit_list(tree: Tree, list: List, visit: Id -> () fails E) fails E {
+    for id in tree.items(list) { visit(id)? }
+}
+
+@inline
+priv fn visit_optional(id: OptionalId, visit: Id -> () fails E) fails E {
+    if id.get() is .Some(present) { visit(present)? }
+}

@@ -1,0 +1,127 @@
+// What a refused program reports. See docs/usage.md.
+namespace javascript
+
+@derive(Copy, Eq, Show)
+pub struct SyntaxError { pub reason: Reason, pub at: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct Position { pub line: u32, pub column: u32 }
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum Reason {
+    UnexpectedToken, UnexpectedEnd, UnexpectedCharacter
+    UnterminatedString, UnterminatedTemplate, UnterminatedComment, UnterminatedRegExp
+    InvalidEscape, InvalidNumber, InvalidRegExp, InvalidRegExpFlags
+    LegacyOctal, ReservedWord, EscapedKeyword
+    AwaitIsReserved, YieldIsReserved, ArgumentsNotAllowed
+    InvalidAssignmentTarget, InvalidPattern, RestNotLast, RestWithInitializer
+    ShorthandInitializer, DuplicateProto, MixedCoalesce, UnaryBeforeExponent
+    DeleteIdentifier, DeletePrivate
+    YieldInParameters, AwaitInParameters, DuplicateParameter, StrictBinding, StrictDirective
+    GetterParameters, SetterParameters
+    Redeclaration, LetBinding, MissingInitializer, LoopInitializer
+    DuplicateDefault, UnknownLabel, DuplicateLabel, InvalidBreak, InvalidContinue
+    ReturnOutsideFunction, NewTargetOutsideFunction, SuperOutsideMethod, SuperCallOutsideConstructor
+    WithInStrict, NewlineAfterThrow, MissingCatch, DeclarationNotAllowed, UsingNotAllowed
+    DuplicateConstructor, InvalidConstructor, InvalidPrototype, InvalidDecorator
+    DuplicatePrivateName, UnknownPrivateName
+    ModuleOnly, DuplicateExport, UnknownExport, DuplicateAttribute, LoneSurrogate
+    OptionalChainTemplate, OptionalChainNew, ImportNotConstructible
+    TooDeep, TooLong
+}
+
+pub fn Reason.message(reason: Reason) -> str {
+    match reason {
+        .UnexpectedToken => "unexpected token"
+        .UnexpectedEnd => "unexpected end of input"
+        .UnexpectedCharacter => "unexpected character"
+        .UnterminatedString => "string is not closed"
+        .UnterminatedTemplate => "template is not closed"
+        .UnterminatedComment => "comment is not closed"
+        .UnterminatedRegExp => "regular expression is not closed"
+        .InvalidEscape => "invalid escape sequence"
+        .InvalidNumber => "invalid number"
+        .InvalidRegExp => "invalid regular expression"
+        .InvalidRegExpFlags => "invalid regular expression flags"
+        .LegacyOctal => "legacy octal is not allowed in strict mode"
+        .ReservedWord => "reserved word used as an identifier"
+        .EscapedKeyword => "keyword must not contain escapes"
+        .AwaitIsReserved => "await cannot be used as an identifier here"
+        .YieldIsReserved => "yield cannot be used as an identifier here"
+        .ArgumentsNotAllowed => "arguments cannot be used in a class field or static block"
+        .InvalidAssignmentTarget => "invalid assignment target"
+        .InvalidPattern => "invalid destructuring pattern"
+        .RestNotLast => "a rest element must be last"
+        .RestWithInitializer => "a rest element cannot have a default value"
+        .ShorthandInitializer => "a shorthand property can only have a default value in a pattern"
+        .DuplicateProto => "__proto__ is set twice"
+        .MixedCoalesce => "?? cannot be mixed with || or && without parentheses"
+        .UnaryBeforeExponent => "a unary expression before ** needs parentheses"
+        .DeleteIdentifier => "a variable cannot be deleted in strict mode"
+        .DeletePrivate => "a private field cannot be deleted"
+        .YieldInParameters => "yield cannot be used in parameters"
+        .AwaitInParameters => "await cannot be used in parameters"
+        .DuplicateParameter => "duplicate parameter name"
+        .StrictBinding => "this name cannot be bound or assigned in strict mode"
+        .StrictDirective => "\"use strict\" needs a simple parameter list"
+        .GetterParameters => "a getter takes no parameters"
+        .SetterParameters => "a setter takes exactly one parameter"
+        .Redeclaration => "this name has already been declared"
+        .LetBinding => "let cannot be a lexically bound name"
+        .MissingInitializer => "this declaration needs an initializer"
+        .LoopInitializer => "a for-in or for-of declaration cannot have an initializer"
+        .DuplicateDefault => "a switch can have only one default clause"
+        .UnknownLabel => "label is not defined"
+        .DuplicateLabel => "label has already been declared"
+        .InvalidBreak => "break outside a loop or switch"
+        .InvalidContinue => "continue outside a loop"
+        .ReturnOutsideFunction => "return outside a function"
+        .NewTargetOutsideFunction => "new.target outside a function"
+        .SuperOutsideMethod => "super outside a method"
+        .SuperCallOutsideConstructor => "super() outside a derived constructor"
+        .WithInStrict => "with is not allowed in strict mode"
+        .NewlineAfterThrow => "throw needs an expression on the same line"
+        .MissingCatch => "try needs a catch or finally clause"
+        .DeclarationNotAllowed => "a declaration is not allowed here"
+        .UsingNotAllowed => "a using declaration is not allowed here"
+        .DuplicateConstructor => "a class can have only one constructor"
+        .InvalidConstructor => "a constructor cannot be a field, an accessor, a generator, async or private"
+        .InvalidPrototype => "a class cannot have a static property named prototype"
+        .InvalidDecorator => "a decorator is not allowed here"
+        .DuplicatePrivateName => "this private name has already been declared"
+        .UnknownPrivateName => "this private name is not declared in an enclosing class"
+        .ModuleOnly => "import and export are only allowed at the top level of a module"
+        .DuplicateExport => "this name has already been exported"
+        .UnknownExport => "this export is not defined"
+        .DuplicateAttribute => "duplicate import attribute"
+        .LoneSurrogate => "a module export name must be well-formed Unicode"
+        .OptionalChainTemplate => "a tagged template cannot be used in an optional chain"
+        .OptionalChainNew => "an optional chain cannot be constructed with new"
+        .ImportNotConstructible => "import() cannot be used with new"
+        .TooDeep => "the program is nested too deeply"
+        .TooLong => "the program is too long"
+    }
+}
+
+pub fn position_of(source: str, at: u32) -> Position {
+    let text: [u8] = source
+    let line: u32 = 1
+    let line_start: u64 = 0
+    let i: u64 = 0
+    let end = std.num.min(at.to_u64(), text.len())
+    while i < end {
+        let width = line_break_at(text, i)
+        i += std.num.max(width, 1)
+        if width > 0 && i <= end {
+            line += 1
+            line_start = i
+        }
+    }
+    Position { line, column: utf16_len(text[line_start..end]) + 1 }
+}
+
+pub fn SyntaxError.render(error: SyntaxError, source: str) -> str {
+    let position = position_of(source, error.at)
+    "${position.line}:${position.column}: ${error.reason.message()}"
+}

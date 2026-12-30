@@ -1,0 +1,631 @@
+// Expressions. See docs/design.md.
+namespace javascript
+
+priv fn settle(mut p: Parser, base: u64) fails { SyntaxError } {
+    for i in base..p.unresolved.len() {
+        let flaw = p.unresolved[i]
+        if data(p, flaw.object) is .ObjectExpression(_) { fail flaw.error }
+    }
+    p.unresolved.truncate(base)
+}
+
+priv fn parse_expression(mut p: Parser, allow_in: bool) -> Id fails { SyntaxError } {
+    let base = p.unresolved.len()
+    let id = parse_expression_cover(mut p, allow_in)?
+    settle(mut p, base)?
+    id
+}
+
+priv fn parse_expression_cover(mut p: Parser, allow_in: bool) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let first = parse_assign_cover(mut p, allow_in)?
+    if token(p) != .Comma { return first }
+    let base = list_base(p)
+    p.pending.push(first)
+    while eat(mut p, .Comma)? {
+        let following = parse_assign_cover(mut p, allow_in)?
+        p.pending.push(following)
+    }
+    let list = close_list(mut p, base)
+    push(mut p, start, .SequenceExpression(list))
+}
+
+priv fn parse_assign(mut p: Parser, allow_in: bool) -> Id fails { SyntaxError } {
+    let base = p.unresolved.len()
+    let id = parse_assign_cover(mut p, allow_in)?
+    settle(mut p, base)?
+    id
+}
+
+priv fn parse_assign_cover(mut p: Parser, allow_in: bool) -> Id fails { SyntaxError } {
+    descend(mut p)?
+    let id = parse_assign_inner(mut p, allow_in)?
+    ascend(mut p)
+    id
+}
+
+priv fn parse_assign_inner(mut p: Parser, allow_in: bool) -> Id fails { SyntaxError } {
+    if p.context.in_generator && at_word(p, .Yield) { return parse_yield(mut p, allow_in)? }
+    let start = p.lexeme.start
+    if token(p) is .ParenLeft | .Name {
+        p.arrow_at = start
+        p.arrow_allows_in = allow_in
+    }
+    let left = parse_conditional(mut p, allow_in)?
+    let .Some(operator) = assignment_operator(token(p)) else { return left }
+    if is_bare_arrow(p, left, start) { fail unexpected(p) }
+    match operator {
+        .Assign => check_assign_target(mut p, left)?
+        .And | .Or | .Coalesce => check_simple_target(p, left, false)?
+        _ => check_simple_target(p, left, true)?
+    }
+    next(mut p)?
+    let right = parse_assign(mut p, allow_in)?
+    push(mut p, start, .AssignmentExpression { operator, left, right })
+}
+
+@inline
+priv fn is_bare_arrow(p: Parser, id: Id, start: u32) -> bool {
+    data(p, id) is .ArrowFunctionExpression { .. } && start_of(p, id) == start
+}
+
+priv fn parse_yield(mut p: Parser, allow_in: bool) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    if p.suspensions.yields == NOWHERE { p.suspensions.yields = start }
+    next(mut p)?
+    let is_alone = p.lexeme.newline || token(p) is .ParenRight | .BracketRight | .BraceRight | .Comma | .Semicolon |
+        .Colon | .In | .End
+    if is_alone { return push(mut p, start, .YieldExpression { argument: none(), delegate: false }) }
+    let delegate = eat(mut p, .Star)?
+    let argument = parse_assign(mut p, allow_in)?
+    push(mut p, start, .YieldExpression { argument: some(argument), delegate })
+}
+
+priv fn parse_conditional(mut p: Parser, allow_in: bool) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let condition = parse_binary(mut p, allow_in)?
+    if token(p) != .Question || is_bare_arrow(p, condition, start) { return condition }
+    next(mut p)?
+    let consequent = parse_assign(mut p, true)?
+    expect(mut p, .Colon)?
+    let alternate = parse_assign(mut p, allow_in)?
+    push(mut p, start, .ConditionalExpression { condition, consequent, alternate })
+}
+
+priv fn parse_binary(mut p: Parser, allow_in: bool) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let left = parse_operand(mut p, allow_in, 0)?
+    if is_bare_arrow(p, left, start) { return left }
+    parse_operators(mut p, left, start, 0, allow_in)?
+}
+
+priv fn parse_operand(mut p: Parser, allow_in: bool, minimum: u8) -> Id fails { SyntaxError } {
+    if token(p) != .PrivateName { return parse_unary(mut p, true)? }
+    let start = p.lexeme.start
+    let name = p.lexeme.name
+    next(mut p)?
+    let relational = infix(.In)
+    let is_allowed = if relational is .Some(found) { allow_in && token(p) == .In && minimum < found.precedence } else { false }
+    if !is_allowed { fail error_at(.UnexpectedToken, start) }
+    use_private(mut p, name, start)?
+    push(mut p, start, .PrivateIdentifier(name))
+}
+
+priv fn parse_operators(mut p: Parser, first: Id, start: u32, minimum: u8, allow_in: bool) -> Id fails { SyntaxError } {
+    let left = first
+    while infix(token(p)) is .Some(found) {
+        if found.precedence <= minimum || token(p) == .In && !allow_in { break }
+        next(mut p)?
+        let right_start = p.lexeme.start
+        let is_coalesce = found.operator == .Logical(.Coalesce)
+        let binding_power = if is_coalesce { found.precedence + 1 } else { found.precedence }
+        let operand = parse_operand(mut p, allow_in, binding_power)?
+        if is_bare_arrow(p, operand, right_start) { fail unexpected(p) }
+        let right = parse_operators(mut p, operand, right_start, binding_power, allow_in)?
+        match found.operator {
+            .Binary(operator) => left = push(mut p, start, .BinaryExpression { operator, left, right })
+            .Logical(operator) => {
+                left = push(mut p, start, .LogicalExpression { operator, left, right })
+                let is_mixed = if is_coalesce { token(p) is .Or | .And } else { token(p) == .Coalesce }
+                if is_mixed { fail error_at(.MixedCoalesce, p.lexeme.start) }
+            }
+        }
+    }
+    left
+}
+
+priv fn parse_nested_unary(mut p: Parser, takes_exponent: bool) -> Id fails { SyntaxError } {
+    descend(mut p)?
+    let id = parse_unary(mut p, takes_exponent)?
+    ascend(mut p)
+    id
+}
+
+priv fn parse_unary(mut p: Parser, takes_exponent: bool) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    if unary_operator(token(p)) is .Some(operator) {
+        next(mut p)?
+        let argument = parse_nested_unary(mut p, false)?
+        if operator == .Delete { check_delete(p, argument)? }
+        refuse_exponent(p)?
+        return push(mut p, start, .UnaryExpression { operator, argument })
+    }
+    if p.context.in_async && at_word(p, .Await) {
+        let id = parse_await(mut p)?
+        refuse_exponent(p)?
+        return id
+    }
+    let operand = if update_operator(token(p)) is .Some(operator) {
+        next(mut p)?
+        let argument = parse_nested_unary(mut p, false)?
+        check_simple_target(p, argument, true)?
+        push(mut p, start, .UpdateExpression { operator, prefix: true, argument })
+    } else {
+        parse_postfix(mut p)?
+    }
+    if !takes_exponent || token(p) != .StarStar || is_bare_arrow(p, operand, start) { return operand }
+    next(mut p)?
+    let right = parse_nested_unary(mut p, true)?
+    push(mut p, start, .BinaryExpression { operator: .Exponent, left: operand, right })
+}
+
+priv fn refuse_exponent(p: Parser) fails { SyntaxError } {
+    if token(p) == .StarStar { fail error_at(.UnaryBeforeExponent, p.lexeme.start) }
+}
+
+priv fn parse_await(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    if p.suspensions.awaits == NOWHERE { p.suspensions.awaits = start }
+    next(mut p)?
+    let argument = parse_nested_unary(mut p, false)?
+    push(mut p, start, .AwaitExpression(argument))
+}
+
+priv fn check_delete(p: Parser, argument: Id) fails { SyntaxError } {
+    let at = start_of(p, argument)
+    if p.context.strict && data(p, argument) is .Identifier(_) { fail error_at(.DeleteIdentifier, at) }
+    let target = if data(p, argument) is .ChainExpression(chained) { chained } else { argument }
+    if data(p, target) is .MemberExpression { property, .. } {
+        if data(p, property) is .PrivateIdentifier(_) { fail error_at(.DeletePrivate, at) }
+    }
+}
+
+priv fn parse_postfix(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let argument = parse_left_hand_side(mut p)?
+    if p.lexeme.newline { return argument }
+    let .Some(operator) = update_operator(token(p)) else { return argument }
+    check_simple_target(p, argument, true)?
+    next(mut p)?
+    push(mut p, start, .UpdateExpression { operator, prefix: false, argument })
+}
+
+priv fn parse_left_hand_side(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let primary = parse_primary(mut p)?
+    if is_bare_arrow(p, primary, start) { return primary }
+    parse_subscripts(mut p, start, primary, true)?
+}
+
+priv fn parse_subscripts(mut p: Parser, start: u32, base: Id, allow_calls: bool) -> Id fails { SyntaxError } {
+    let id = base
+    let is_chain = false
+    while true {
+        match token(p) {
+            .Dot => {
+                next(mut p)?
+                id = parse_member(mut p, start, id, false)?
+            }
+            .BracketLeft => id = parse_computed_member(mut p, start, id, false)?
+            .ParenLeft if allow_calls => {
+                let arguments = parse_arguments(mut p)?
+                id = push(mut p, start, .CallExpression { callee: id, arguments, optional: false })
+            }
+            .TemplateFull | .TemplateHead => {
+                if is_chain { fail error_at(.OptionalChainTemplate, p.lexeme.start) }
+                let quasi = parse_template(mut p, true)?
+                id = push(mut p, start, .TaggedTemplateExpression { tag: id, quasi })
+            }
+            .QuestionDot => {
+                if !allow_calls { fail error_at(.OptionalChainNew, p.lexeme.start) }
+                is_chain = true
+                next(mut p)?
+                id = parse_optional(mut p, start, id)?
+            }
+            _ => break
+        }
+    }
+    if is_chain { push(mut p, start, .ChainExpression(id)) } else { id }
+}
+
+priv fn parse_optional(mut p: Parser, start: u32, base: Id) -> Id fails { SyntaxError } {
+    match token(p) {
+        .ParenLeft => {
+            let arguments = parse_arguments(mut p)?
+            push(mut p, start, .CallExpression { callee: base, arguments, optional: true })
+        }
+        .BracketLeft => parse_computed_member(mut p, start, base, true)?
+        .TemplateFull | .TemplateHead => fail error_at(.OptionalChainTemplate, p.lexeme.start)
+        _ => parse_member(mut p, start, base, true)?
+    }
+}
+
+priv fn parse_member(mut p: Parser, start: u32, object: Id, optional: bool) -> Id fails { SyntaxError } {
+    let property = if token(p) == .PrivateName {
+        if data(p, object) is .Super { fail unexpected(p) }
+        parse_private_name(mut p)?
+    } else {
+        parse_identifier_name(mut p)?
+    }
+    push(mut p, start, .MemberExpression { object, property, computed: false, optional })
+}
+
+priv fn parse_computed_member(mut p: Parser, start: u32, object: Id, optional: bool) -> Id fails { SyntaxError } {
+    next(mut p)?
+    let property = parse_expression(mut p, true)?
+    expect(mut p, .BracketRight)?
+    push(mut p, start, .MemberExpression { object, property, computed: true, optional })
+}
+
+priv fn parse_private_name(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let name = p.lexeme.name
+    use_private(mut p, name, start)?
+    next(mut p)?
+    push(mut p, start, .PrivateIdentifier(name))
+}
+
+priv fn parse_arguments(mut p: Parser) -> List fails { SyntaxError } {
+    let flaws = p.unresolved.len()
+    let base = list_base(p)
+    parse_argument_items(mut p)?
+    settle(mut p, flaws)?
+    close_list(mut p, base)
+}
+
+priv fn parse_argument_items(mut p: Parser) fails { SyntaxError } {
+    expect(mut p, .ParenLeft)?
+    while token(p) != .ParenRight {
+        let argument = if token(p) == .Ellipsis { parse_spread(mut p)? } else { parse_assign_cover(mut p, true)? }
+        p.pending.push(argument)
+        if token(p) != .ParenRight { expect(mut p, .Comma)? }
+    }
+    next(mut p)?
+}
+
+priv fn parse_spread(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    next(mut p)?
+    let argument = parse_assign_cover(mut p, true)?
+    let id = push(mut p, start, .SpreadElement(argument))
+    if token(p) == .Comma { p.rests_before_comma.push(id) }
+    id
+}
+
+priv fn parse_primary(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    match token(p) {
+        .Name => parse_name_expression(mut p)?
+        .Number => {
+            check_octal(p)?
+            let raw = p.tree.numbers.len().to_u32()
+            p.tree.numbers.push(p.number)
+            parse_atom(mut p, .NumericLiteral(Number { raw }))?
+        }
+        .String => parse_string(mut p)?
+        .BigInt => parse_atom(mut p, .BigIntLiteral(p.lexeme.name))?
+        .Null => parse_atom(mut p, .NullLiteral)?
+        .True => parse_atom(mut p, .BooleanLiteral(true))?
+        .False => parse_atom(mut p, .BooleanLiteral(false))?
+        .This => parse_atom(mut p, .ThisExpression)?
+        .TemplateFull | .TemplateHead => parse_template(mut p, false)?
+        .ParenLeft => parse_parenthesized(mut p)?
+        .BracketLeft => parse_array(mut p)?
+        .BraceLeft => parse_object(mut p)?
+        .Function => {
+            next(mut p)?
+            parse_function_expression(mut p, start, false)?
+        }
+        .Class | .At => {
+            let decorators = parse_decorators(mut p)?
+            parse_class(mut p, start, decorators, .Expression)?
+        }
+        .New => parse_new(mut p)?
+        .Super => parse_super(mut p)?
+        .Import => parse_import_expression(mut p)?
+        .Slash | .DivideAssign => scan_regexp(mut p)?
+        _ => fail unexpected(p)
+    }
+}
+
+@inline
+priv fn parse_atom(mut p: Parser, atom: Data) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    next(mut p)?
+    push(mut p, start, atom)
+}
+
+@inline
+priv fn check_octal(p: Parser) fails { SyntaxError } {
+    if p.lexeme.octal && p.context.strict { fail error_at(.LegacyOctal, p.lexeme.start) }
+}
+
+priv fn parse_string(mut p: Parser) -> Id fails { SyntaxError } {
+    if token(p) != .String { fail unexpected(p) }
+    check_octal(p)?
+    parse_atom(mut p, .StringLiteral(p.lexeme.name))?
+}
+
+priv fn check_identifier(mut p: Parser, name: Name, at: u32) fails { SyntaxError } {
+    if name.raw > word(.Await).raw { return }
+    if is_keyword(name) { fail error_at(.EscapedKeyword, at) }
+    if name == word(.Yield) && (p.context.in_generator || p.context.strict) { fail error_at(.YieldIsReserved, at) }
+    if name == word(.Await) {
+        if p.context.in_async || p.goal == .Module || p.context.in_static_block { fail error_at(.AwaitIsReserved, at) }
+        if p.suspensions.await_names == NOWHERE { p.suspensions.await_names = at }
+    }
+    if p.context.strict && is_strict_reserved(name) { fail error_at(.ReservedWord, at) }
+}
+
+@inline
+priv fn is_forbidden_arguments(p: Parser, name: Name) -> bool {
+    p.context.forbids_arguments && name == word(.Arguments)
+}
+
+priv fn check_reference_name(mut p: Parser, name: Name, at: u32) fails { SyntaxError } {
+    if is_forbidden_arguments(p, name) { fail error_at(.ArgumentsNotAllowed, at) }
+    check_identifier(mut p, name, at)?
+}
+
+priv fn parse_identifier(mut p: Parser) -> Id fails { SyntaxError } {
+    if token(p) != .Name {
+        fail if is_word(token(p)) { error_at(.ReservedWord, p.lexeme.start) } else { unexpected(p) }
+    }
+    check_identifier(mut p, p.lexeme.name, p.lexeme.start)?
+    parse_atom(mut p, .Identifier(p.lexeme.name))?
+}
+
+@inline
+priv fn is_word(t: Token) -> bool { t == .Name || t >= .Break }
+
+priv fn parse_identifier_name(mut p: Parser) -> Id fails { SyntaxError } {
+    if !is_word(token(p)) { fail unexpected(p) }
+    parse_atom(mut p, .Identifier(p.lexeme.name))?
+}
+
+priv fn parse_name_expression(mut p: Parser) -> Id fails { SyntaxError } {
+    let first = p.lexeme
+    let can_be_arrow = p.arrow_at == first.start
+    if at_word(p, .Async) {
+        let ahead = peek(mut p)?
+        if ahead.token == .Function && !ahead.newline {
+            next(mut p)?
+            next(mut p)?
+            return parse_function_expression(mut p, first.start, true)?
+        }
+        if can_be_arrow && !ahead.newline {
+            if ahead.token == .ParenLeft { return parse_async_call(mut p)? }
+            if ahead.token == .Name {
+                let here = mark(p)
+                next(mut p)?
+                next(mut p)?
+                let is_arrow = token(p) == .Arrow && !p.lexeme.newline
+                rewind(mut p, here)
+                if is_arrow { return parse_async_name_arrow(mut p)? }
+            }
+        }
+    }
+    check_reference_name(mut p, first.name, first.start)?
+    let id = parse_atom(mut p, .Identifier(first.name))?
+    if !can_be_arrow || token(p) != .Arrow || p.lexeme.newline { return id }
+    let base = list_base(p)
+    p.pending.push(id)
+    parse_arrow(mut p, first.start, base, false, p.arrow_allows_in)?
+}
+
+priv fn parse_async_name_arrow(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    next(mut p)?
+    if p.lexeme.name == word(.Await) { fail error_at(.AwaitIsReserved, p.lexeme.start) }
+    let param = parse_identifier(mut p)?
+    let base = list_base(p)
+    p.pending.push(param)
+    parse_arrow(mut p, start, base, true, p.arrow_allows_in)?
+}
+
+priv fn parse_async_call(mut p: Parser) -> Id fails { SyntaxError } {
+    let callee = p.lexeme
+    let allow_in = p.arrow_allows_in
+    let outer = p.suspensions
+    let base = list_base(p)
+    p.suspensions = no_suspensions()
+    next(mut p)?
+    parse_argument_items(mut p)?
+    if token(p) == .Arrow && !p.lexeme.newline {
+        refuse_suspensions(p)?
+        if p.suspensions.await_names != NOWHERE { fail error_at(.AwaitIsReserved, p.suspensions.await_names) }
+        p.suspensions = outer
+        return parse_arrow(mut p, callee.start, base, true, allow_in)?
+    }
+    p.suspensions = merge_suspensions(outer, p.suspensions)
+    let arguments = close_list(mut p, base)
+    let id = push_span(mut p, callee.start, callee.end, .Identifier(callee.name))
+    push(mut p, callee.start, .CallExpression { callee: id, arguments, optional: false })
+}
+
+priv fn refuse_suspensions(p: Parser) fails { SyntaxError } {
+    if p.suspensions.yields != NOWHERE { fail error_at(.YieldInParameters, p.suspensions.yields) }
+    if p.suspensions.awaits != NOWHERE { fail error_at(.AwaitInParameters, p.suspensions.awaits) }
+}
+
+priv fn merge_suspensions(outer: Suspensions, inner: Suspensions) -> Suspensions {
+    Suspensions {
+        yields: std.num.min(outer.yields, inner.yields),
+        awaits: std.num.min(outer.awaits, inner.awaits),
+        await_names: std.num.min(outer.await_names, inner.await_names),
+    }
+}
+
+priv fn parse_parenthesized(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let can_be_arrow = p.arrow_at == start
+    let allow_in = p.arrow_allows_in
+    let outer = p.suspensions
+    let base = list_base(p)
+    p.suspensions = no_suspensions()
+    next(mut p)?
+    let inner_start = p.lexeme.start
+    let arrow_only_at = NOWHERE
+    while token(p) != .ParenRight {
+        if token(p) == .Ellipsis {
+            arrow_only_at = p.lexeme.start
+            let rest = parse_binding_rest(mut p)?
+            p.pending.push(rest)
+            if token(p) == .Comma { fail error_at(.RestNotLast, p.lexeme.start) }
+            break
+        }
+        let element = parse_assign_cover(mut p, true)?
+        p.pending.push(element)
+        if token(p) == .ParenRight { break }
+        let comma = p.lexeme.start
+        expect(mut p, .Comma)?
+        if token(p) == .ParenRight { arrow_only_at = comma }
+    }
+    let inner_end = p.previous_end
+    let count = p.pending.len() - base
+    if count == 0 { arrow_only_at = p.lexeme.start }
+    expect(mut p, .ParenRight)?
+    if can_be_arrow && token(p) == .Arrow && !p.lexeme.newline {
+        refuse_suspensions(p)?
+        p.suspensions = merge_suspensions(outer, p.suspensions)
+        return parse_arrow(mut p, start, base, false, allow_in)?
+    }
+    if arrow_only_at != NOWHERE { fail error_at(.UnexpectedToken, arrow_only_at) }
+    p.suspensions = merge_suspensions(outer, p.suspensions)
+    let id = if count == 1 {
+        let only = p.pending[base]
+        p.pending.truncate(base)
+        only
+    } else {
+        let list = close_list(mut p, base)
+        push_span(mut p, inner_start, inner_end, .SequenceExpression(list))
+    }
+    p.parenthesized.push(id)
+    id
+}
+
+priv fn parse_array(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let base = list_base(p)
+    next(mut p)?
+    while token(p) != .BracketRight {
+        if token(p) == .Comma {
+            let hole = push_span(mut p, p.lexeme.start, p.lexeme.start, .Hole)
+            p.pending.push(hole)
+            next(mut p)?
+            continue
+        }
+        let element = if token(p) == .Ellipsis { parse_spread(mut p)? } else { parse_assign_cover(mut p, true)? }
+        p.pending.push(element)
+        if token(p) != .BracketRight { expect(mut p, .Comma)? }
+    }
+    next(mut p)?
+    let list = close_list(mut p, base)
+    push(mut p, start, .ArrayExpression(list))
+}
+
+priv fn parse_template(mut p: Parser, is_tagged: bool) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let base = list_base(p)
+    while true {
+        if p.lexeme.invalid && !is_tagged { fail error_at(.InvalidEscape, p.lexeme.start) }
+        let tail = token(p) is .TemplateFull | .TemplateTail
+        let closer: u32 = if tail { 1 } else { 2 }
+        let cooked = if p.lexeme.invalid { OptionalName { raw: ABSENT } } else { OptionalName { raw: p.lexeme.name.raw } }
+        let element = push_span(mut p, p.lexeme.start + 1, p.lexeme.end - closer, .TemplateElement { cooked, tail })
+        p.pending.push(element)
+        next(mut p)?
+        if tail { break }
+        let expression = parse_expression(mut p, true)?
+        p.pending.push(expression)
+        rescan_template(mut p)?
+    }
+    let quasis = close_every_second(mut p, base)
+    let expressions = close_every_second(mut p, base + 1)
+    p.pending.truncate(base)
+    push(mut p, start, .TemplateLiteral { quasis, expressions })
+}
+
+priv fn close_every_second(mut p: Parser, first: u64) -> List {
+    let from = p.tree.links.len()
+    p.tree.links.push(Id { raw: 0 })
+    let at = first
+    while at < p.pending.len() {
+        p.tree.links.push(p.pending[at])
+        at += 2
+    }
+    p.tree.links[from] = Id { raw: (p.tree.links.len() - from - 1).to_u32() }
+    List { from: from.to_u32() }
+}
+
+priv fn parse_new(mut p: Parser) -> Id fails { SyntaxError } {
+    let keyword = p.lexeme
+    next(mut p)?
+    if token(p) == .Dot { return parse_new_target(mut p, keyword)? }
+    let callee_start = p.lexeme.start
+    p.arrow_at = NOWHERE
+    let is_import = token(p) == .Import
+    descend(mut p)?
+    let primary = parse_primary(mut p)?
+    ascend(mut p)
+    if is_import && data(p, primary) is .ImportExpression { .. } { fail error_at(.ImportNotConstructible, callee_start) }
+    let callee = parse_subscripts(mut p, callee_start, primary, false)?
+    let arguments = if token(p) == .ParenLeft { parse_arguments(mut p)? } else { EMPTY_LIST }
+    push(mut p, keyword.start, .NewExpression { callee, arguments })
+}
+
+priv fn parse_new_target(mut p: Parser, keyword: Lexeme) -> Id fails { SyntaxError } {
+    let meta = push_span(mut p, keyword.start, keyword.end, .Identifier(keyword.name))
+    next(mut p)?
+    if !at_word(p, .Target) { fail unexpected(p) }
+    if !p.context.allow_new_target { fail error_at(.NewTargetOutsideFunction, keyword.start) }
+    let property = parse_identifier_name(mut p)?
+    push(mut p, keyword.start, .MetaProperty { meta, property })
+}
+
+priv fn parse_super(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    next(mut p)?
+    match token(p) {
+        .ParenLeft => if !p.context.allow_super_call { fail error_at(.SuperCallOutsideConstructor, start) }
+        .Dot | .BracketLeft => if !p.context.allow_super { fail error_at(.SuperOutsideMethod, start) }
+        _ => fail unexpected(p)
+    }
+    push(mut p, start, .Super)
+}
+
+priv fn parse_import_expression(mut p: Parser) -> Id fails { SyntaxError } {
+    let keyword = p.lexeme
+    let phase = ImportPhase.Evaluation
+    next(mut p)?
+    if eat(mut p, .Dot)? {
+        if at_word(p, .Meta) {
+            if p.goal != .Module { fail error_at(.ModuleOnly, keyword.start) }
+            let meta = push_span(mut p, keyword.start, keyword.end, .Identifier(keyword.name))
+            let property = parse_identifier_name(mut p)?
+            return push(mut p, keyword.start, .MetaProperty { meta, property })
+        }
+        phase = if at_word(p, .Defer) { .Defer } else { .Source }
+        if phase == .Source && !at_word(p, .Source) { fail unexpected(p) }
+        next(mut p)?
+    }
+    expect(mut p, .ParenLeft)?
+    let source = parse_assign(mut p, true)?
+    let options = none()
+    if eat(mut p, .Comma)? && token(p) != .ParenRight {
+        options = some(parse_assign(mut p, true)?)
+        let _ = eat(mut p, .Comma)?
+    }
+    expect(mut p, .ParenRight)?
+    push(mut p, keyword.start, .ImportExpression { source, options, phase })
+}

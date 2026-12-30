@@ -1,0 +1,489 @@
+// Statements and variable declarations. See docs/design.md.
+namespace javascript
+
+@derive(Copy, Eq)
+@repr(u8)
+priv enum Place { List, Label, If, Nested }
+
+@derive(Copy)
+priv struct ForHead { start: u32, await_at: u32 }
+
+priv fn parse_statements(mut p: Parser, closer: Token, has_directives: bool) -> List fails { SyntaxError } {
+    let base = list_base(p)
+    let in_prologue = has_directives
+    while token(p) != closer {
+        in_prologue = in_prologue && token(p) == .String
+        let id = parse_statement(mut p, .List)?
+        if in_prologue { in_prologue = mark_directive(mut p, id) }
+        p.pending.push(id)
+    }
+    close_list(mut p, base)
+}
+
+priv fn mark_directive(mut p: Parser, id: Id) -> bool {
+    let .ExpressionStatement { expression, .. } = data(p, id) else { return false }
+    if !(data(p, expression) is .StringLiteral(_)) { return false }
+    set_data(mut p, id, .ExpressionStatement { expression, directive: true })
+    true
+}
+
+priv fn parse_statement(mut p: Parser, place: Place) -> Id fails { SyntaxError } {
+    descend(mut p)?
+    let id = parse_statement_inner(mut p, place)?
+    ascend(mut p)
+    id
+}
+
+priv fn parse_statement_inner(mut p: Parser, place: Place) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    match token(p) {
+        .BraceLeft => return parse_block(mut p)?
+        .Semicolon => return parse_atom(mut p, .EmptyStatement)?
+        .Var | .Const | .Name => {
+            if declaration_kind(mut p, place, false)? is .Some(kind) { return parse_variable_statement(mut p, kind, place)? }
+            return parse_name_statement(mut p, place)?
+        }
+        .Function => {
+            next(mut p)?
+            return parse_nested_function(mut p, start, place)?
+        }
+        .Class | .At => return parse_class_statement(mut p, place)?
+        .If => return parse_if(mut p)?
+        .Return => return parse_return(mut p)?
+        .For => return parse_for(mut p)?
+        .While => return parse_while(mut p)?
+        .Do => return parse_do_while(mut p)?
+        .Break | .Continue => return parse_jump(mut p)?
+        .Throw => return parse_throw(mut p)?
+        .Try => return parse_try(mut p)?
+        .Switch => return parse_switch(mut p)?
+        .With => return parse_with(mut p)?
+        .Debugger => {
+            next(mut p)?
+            semicolon(mut p)?
+            return push(mut p, start, .DebuggerStatement)
+        }
+        .Import => {
+            let ahead = peek(mut p)?
+            if !(ahead.token is .ParenLeft | .Dot) { return parse_import(mut p, place)? }
+        }
+        .Export => return parse_export(mut p, start, EMPTY_LIST, place)?
+        _ => {}
+    }
+    parse_expression_statement(mut p)?
+}
+
+priv fn parse_expression_statement(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let expression = parse_expression(mut p, true)?
+    semicolon(mut p)?
+    push(mut p, start, .ExpressionStatement { expression, directive: false })
+}
+
+priv fn parse_name_statement(mut p: Parser, place: Place) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    if at_word(p, .Async) {
+        let ahead = peek(mut p)?
+        if ahead.token == .Function && !ahead.newline {
+            if place != .List { fail error_at(.DeclarationNotAllowed, start) }
+            next(mut p)?
+            next(mut p)?
+            return parse_function_declaration(mut p, start, true, .Declaration)?
+        }
+    }
+    if at_word(p, .Let) && peek(mut p)?.token == .BracketLeft { fail error_at(.DeclarationNotAllowed, start) }
+    let is_label = is_forbidden_arguments(p, p.lexeme.name) && peek(mut p)?.token == .Colon
+    let expression = if is_label { parse_identifier_name(mut p)? } else { parse_expression(mut p, true)? }
+    if token(p) == .Colon && data(p, expression) is .Identifier(name) {
+        return parse_labeled(mut p, start, expression, name, place)?
+    }
+    semicolon(mut p)?
+    push(mut p, start, .ExpressionStatement { expression, directive: false })
+}
+
+priv fn parse_nested_function(mut p: Parser, start: u32, place: Place) -> Id fails { SyntaxError } {
+    if place == .List { return parse_function_declaration(mut p, start, false, .Declaration)? }
+    if place == .Nested || p.context.strict || token(p) == .Star { fail error_at(.DeclarationNotAllowed, start) }
+    if place == .Label { return parse_function_declaration(mut p, start, false, .Declaration)? }
+    enter_scope(mut p, .Block)
+    let id = parse_function_declaration(mut p, start, false, .Declaration)?
+    exit_scope(mut p)
+    id
+}
+
+priv fn parse_class_statement(mut p: Parser, place: Place) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    if place != .List { fail error_at(.DeclarationNotAllowed, start) }
+    let decorators = parse_decorators(mut p)?
+    if token(p) == .Export { return parse_export(mut p, start, decorators, place)? }
+    parse_class(mut p, start, decorators, .Declaration)?
+}
+
+priv fn parse_block(mut p: Parser) -> Id fails { SyntaxError } {
+    enter_scope(mut p, .Block)
+    let id = parse_bare_block(mut p)?
+    exit_scope(mut p)
+    id
+}
+
+priv fn parse_bare_block(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    expect(mut p, .BraceLeft)?
+    let body = parse_statements(mut p, .BraceRight, false)?
+    next(mut p)?
+    push(mut p, start, .BlockStatement(body))
+}
+
+priv fn declaration_kind(mut p: Parser, place: Place, in_for: bool) -> Option<VariableKind> fails { SyntaxError } {
+    if token(p) == .Var { return .Some(.Var) }
+    if token(p) == .Const { return .Some(.Const) }
+    if place != .List { return .None }
+    if at_word(p, .Let) {
+        let ahead = peek(mut p)?
+        let is_binding = is_word(ahead.token) && !(ahead.token is .In | .Instanceof)
+        return if is_binding || ahead.token is .BracketLeft | .BraceLeft { .Some(.Let) } else { .None }
+    }
+    if at_word(p, .Using) {
+        return if starts_using(mut p, in_for)? { .Some(.Using) } else { .None }
+    }
+    if !at_word(p, .Await) || !p.context.in_async { return .None }
+    let ahead = peek(mut p)?
+    if ahead.token != .Name || ahead.name != word(.Using) || ahead.newline || ahead.escaped { return .None }
+    let here = mark(p)
+    next(mut p)?
+    let is_using = starts_using(mut p, false)?
+    rewind(mut p, here)
+    if is_using { .Some(.AwaitUsing) } else { .None }
+}
+
+priv fn starts_using(mut p: Parser, refuses_of: bool) -> bool fails { SyntaxError } {
+    let here = mark(p)
+    next(mut p)?
+    let is_binding = token(p) == .Name && !p.lexeme.newline
+    if is_binding && refuses_of && at_word(p, .Of) {
+        next(mut p)?
+        is_binding = token(p) == .Assign
+    }
+    rewind(mut p, here)
+    is_binding
+}
+
+priv fn parse_variable_statement(mut p: Parser, kind: VariableKind, place: Place) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    if kind != .Var && place != .List { fail error_at(.DeclarationNotAllowed, start) }
+    if kind is .Using | .AwaitUsing && !using_is_allowed(p) { fail error_at(.UsingNotAllowed, start) }
+    let declarations = parse_declarators(mut p, kind, false)?
+    semicolon(mut p)?
+    push(mut p, start, .VariableDeclaration { kind, declarations })
+}
+
+priv fn parse_declarators(mut p: Parser, kind: VariableKind, in_for: bool) -> List fails { SyntaxError } {
+    let base = list_base(p)
+    next(mut p)?
+    if kind == .AwaitUsing { next(mut p)? }
+    while true {
+        let declarator = parse_declarator(mut p, kind, in_for)?
+        p.pending.push(declarator)
+        if !eat(mut p, .Comma)? { break }
+    }
+    close_list(mut p, base)
+}
+
+priv fn parse_declarator(mut p: Parser, kind: VariableKind, in_for: bool) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let target = if kind is .Using | .AwaitUsing { parse_identifier(mut p)? } else { parse_binding(mut p)? }
+    declare_pattern(mut p, target, if kind == .Var { VARIABLE } else { LET_OR_CONST })?
+    let init = none()
+    if eat(mut p, .Assign)? {
+        init = some(parse_assign(mut p, !in_for)?)
+    } else {
+        let needs_init = !(kind is .Var | .Let) || !(data(p, target) is .Identifier(_))
+        if needs_init && !(in_for && at_iteration(p)) { fail error_at(.MissingInitializer, p.lexeme.start) }
+    }
+    push(mut p, start, .VariableDeclarator { target, init })
+}
+
+@inline
+priv fn at_iteration(p: Parser) -> bool { token(p) == .In || at_word(p, .Of) }
+
+priv fn parse_condition(mut p: Parser) -> Id fails { SyntaxError } {
+    expect(mut p, .ParenLeft)?
+    let condition = parse_expression(mut p, true)?
+    expect(mut p, .ParenRight)?
+    condition
+}
+
+priv fn parse_if(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    next(mut p)?
+    let condition = parse_condition(mut p)?
+    let consequent = parse_statement(mut p, .If)?
+    let alternate = if eat(mut p, .Else)? { some(parse_statement(mut p, .If)?) } else { none() }
+    push(mut p, start, .IfStatement { condition, consequent, alternate })
+}
+
+priv fn parse_return(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    if !p.context.in_function { fail error_at(.ReturnOutsideFunction, start) }
+    next(mut p)?
+    let is_alone = token(p) == .Semicolon || ends_statement(p)
+    let argument = if is_alone { none() } else { some(parse_expression(mut p, true)?) }
+    semicolon(mut p)?
+    push(mut p, start, .ReturnStatement(argument))
+}
+
+priv fn parse_throw(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    next(mut p)?
+    if p.lexeme.newline { fail error_at(.NewlineAfterThrow, start) }
+    let argument = parse_expression(mut p, true)?
+    semicolon(mut p)?
+    push(mut p, start, .ThrowStatement(argument))
+}
+
+priv fn parse_with(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    if p.context.strict { fail error_at(.WithInStrict, start) }
+    next(mut p)?
+    let object = parse_condition(mut p)?
+    let body = parse_statement(mut p, .Nested)?
+    push(mut p, start, .WithStatement { object, body })
+}
+
+priv fn parse_labeled(mut p: Parser, start: u32, label: Id, name: Name, place: Place) -> Id fails { SyntaxError } {
+    let known = OptionalName { raw: name.raw }
+    for i in p.first_label..p.labels.len() {
+        if p.labels[i].name == known { fail error_at(.DuplicateLabel, start) }
+    }
+    next(mut p)?
+    let kind: LabelKind = match token(p) {
+        .For | .While | .Do => .Loop
+        .Switch => .Switch
+        _ => .Plain
+    }
+    let i = p.labels.len()
+    while i > p.first_label && p.labels[i - 1].statement == start {
+        i -= 1
+        p.labels[i].statement = p.lexeme.start
+        p.labels[i].kind = kind
+    }
+    p.labels.push(Label { name: known, kind, statement: p.lexeme.start })
+    let body = parse_statement(mut p, if place is .List | .Label { .Label } else { .Nested })?
+    leave_label(mut p)
+    push(mut p, start, .LabeledStatement { label, body })
+}
+
+@inline
+priv fn enter_label(mut p: Parser, kind: LabelKind) {
+    p.labels.push(Label { name: OptionalName { raw: ABSENT }, kind, statement: NOWHERE })
+}
+
+@inline
+priv fn leave_label(mut p: Parser) { p.labels.truncate(p.labels.len() - 1) }
+
+priv fn parse_loop_body(mut p: Parser) -> Id fails { SyntaxError } {
+    enter_label(mut p, .Loop)
+    let body = parse_statement(mut p, .Nested)?
+    leave_label(mut p)
+    body
+}
+
+priv fn parse_jump(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let is_break = token(p) == .Break
+    next(mut p)?
+    let target = none()
+    let name = OptionalName { raw: ABSENT }
+    if token(p) == .Name && !p.lexeme.newline {
+        name = OptionalName { raw: p.lexeme.name.raw }
+        target = some(parse_identifier(mut p)?)
+    }
+    check_jump(p, name, is_break, start)?
+    semicolon(mut p)?
+    push(mut p, start, if is_break { .BreakStatement(target) } else { .ContinueStatement(target) })
+}
+
+priv fn check_jump(p: Parser, name: OptionalName, is_break: bool, at: u32) fails { SyntaxError } {
+    let is_named = name.raw != ABSENT
+    let is_known = false
+    for i in p.first_label..p.labels.len() {
+        let label = p.labels[i]
+        if is_named && label.name != name { continue }
+        is_known = true
+        if label.kind == .Loop || is_break && (is_named || label.kind == .Switch) { return }
+    }
+    let reason: Reason = if is_named && !is_known {
+        .UnknownLabel
+    } else if is_break {
+        .InvalidBreak
+    } else {
+        .InvalidContinue
+    }
+    fail error_at(reason, at)
+}
+
+priv fn parse_while(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    next(mut p)?
+    let condition = parse_condition(mut p)?
+    let body = parse_loop_body(mut p)?
+    push(mut p, start, .WhileStatement { condition, body })
+}
+
+priv fn parse_do_while(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    next(mut p)?
+    let body = parse_loop_body(mut p)?
+    expect(mut p, .While)?
+    let condition = parse_condition(mut p)?
+    let _ = eat(mut p, .Semicolon)?
+    push(mut p, start, .DoWhileStatement { body, condition })
+}
+
+priv fn parse_for(mut p: Parser) -> Id fails { SyntaxError } {
+    let head = ForHead { start: p.lexeme.start, await_at: NOWHERE }
+    next(mut p)?
+    if p.context.in_async && at_word(p, .Await) {
+        head.await_at = p.lexeme.start
+        next(mut p)?
+    }
+    expect(mut p, .ParenLeft)?
+    enter_scope(mut p, .Block)
+    let id = if token(p) == .Semicolon {
+        parse_for_rest(mut p, head, none())?
+    } else if declaration_kind(mut p, .List, true)? is .Some(kind) {
+        parse_for_declaration(mut p, head, kind)?
+    } else {
+        parse_for_expression(mut p, head)?
+    }
+    exit_scope(mut p)
+    id
+}
+
+priv fn parse_for_declaration(mut p: Parser, head: ForHead, kind: VariableKind) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let declarations = parse_declarators(mut p, kind, true)?
+    let left = push(mut p, start, .VariableDeclaration { kind, declarations })
+    if !at_iteration(p) { return parse_for_rest(mut p, head, some(left))? }
+    if list_len(p, declarations) != 1 { fail unexpected(p) }
+    if token(p) == .In && kind is .Using | .AwaitUsing { fail error_at(.UsingNotAllowed, start) }
+    if data(p, item(p, declarations, 0)) is .VariableDeclarator { target, init } {
+        let is_legacy = token(p) == .In && !p.context.strict && kind == .Var && data(p, target) is .Identifier(_)
+        if init.get().is_some() && !is_legacy { fail error_at(.LoopInitializer, start) }
+    }
+    parse_iteration(mut p, head, left)?
+}
+
+priv fn parse_for_expression(mut p: Parser, head: ForHead) -> Id fails { SyntaxError } {
+    let first = p.lexeme
+    let is_let = at_word(p, .Let)
+    let is_async = at_word(p, .Async) && head.await_at == NOWHERE
+    let flaws = p.unresolved.len()
+    let left = parse_expression_cover(mut p, false)?
+    if !at_iteration(p) {
+        settle(mut p, flaws)?
+        return parse_for_rest(mut p, head, some(left))?
+    }
+    if token(p) != .In {
+        let is_bare_async = is_async && p.previous_end == first.end
+        if is_let || is_bare_async { fail error_at(.InvalidAssignmentTarget, first.start) }
+    }
+    check_assign_target(mut p, left)?
+    settle(mut p, flaws)?
+    parse_iteration(mut p, head, left)?
+}
+
+priv fn parse_iteration(mut p: Parser, head: ForHead, left: Id) -> Id fails { SyntaxError } {
+    let is_in = token(p) == .In
+    let is_await = head.await_at != NOWHERE
+    if is_in && is_await { fail error_at(.UnexpectedToken, head.await_at) }
+    next(mut p)?
+    let right = if is_in { parse_expression(mut p, true)? } else { parse_assign(mut p, true)? }
+    expect(mut p, .ParenRight)?
+    let body = parse_loop_body(mut p)?
+    push(mut p, head.start, if is_in {
+        .ForInStatement { left, right, body }
+    } else {
+        .ForOfStatement { left, right, body, is_await }
+    })
+}
+
+priv fn parse_for_rest(mut p: Parser, head: ForHead, init: OptionalId) -> Id fails { SyntaxError } {
+    if head.await_at != NOWHERE { fail error_at(.UnexpectedToken, head.await_at) }
+    expect(mut p, .Semicolon)?
+    let condition = if token(p) == .Semicolon { none() } else { some(parse_expression(mut p, true)?) }
+    expect(mut p, .Semicolon)?
+    let update = if token(p) == .ParenRight { none() } else { some(parse_expression(mut p, true)?) }
+    expect(mut p, .ParenRight)?
+    let body = parse_loop_body(mut p)?
+    push(mut p, head.start, .ForStatement { init, condition, update, body })
+}
+
+priv fn parse_try(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    next(mut p)?
+    let block = parse_block(mut p)?
+    let handler = if token(p) == .Catch { some(parse_catch(mut p)?) } else { none() }
+    let finalizer = if eat(mut p, .Finally)? { some(parse_block(mut p)?) } else { none() }
+    if handler.get().is_none() && finalizer.get().is_none() { fail error_at(.MissingCatch, start) }
+    push(mut p, start, .TryStatement { block, handler, finalizer })
+}
+
+priv fn parse_catch(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let param = none()
+    next(mut p)?
+    enter_scope(mut p, .Block)
+    if eat(mut p, .ParenLeft)? {
+        let target = parse_binding(mut p)?
+        let is_simple = data(p, target) is .Identifier(_)
+        declare_pattern(mut p, target, if is_simple { SIMPLE_CATCH } else { LEXICAL })?
+        expect(mut p, .ParenRight)?
+        param = some(target)
+    }
+    let body = parse_bare_block(mut p)?
+    exit_scope(mut p)
+    push(mut p, start, .CatchClause { param, body })
+}
+
+priv fn parse_switch(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    next(mut p)?
+    let discriminant = parse_condition(mut p)?
+    expect(mut p, .BraceLeft)?
+    enter_label(mut p, .Switch)
+    enter_scope(mut p, .Switch)
+    let base = list_base(p)
+    let has_default = false
+    while token(p) != .BraceRight {
+        if token(p) == .Default {
+            if has_default { fail error_at(.DuplicateDefault, p.lexeme.start) }
+            has_default = true
+        }
+        let case = parse_case(mut p)?
+        p.pending.push(case)
+    }
+    exit_scope(mut p)
+    leave_label(mut p)
+    next(mut p)?
+    let cases = close_list(mut p, base)
+    push(mut p, start, .SwitchStatement { discriminant, cases })
+}
+
+priv fn parse_case(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let condition = none()
+    if eat(mut p, .Case)? {
+        condition = some(parse_expression(mut p, true)?)
+    } else {
+        expect(mut p, .Default)?
+    }
+    expect(mut p, .Colon)?
+    let base = list_base(p)
+    while !(token(p) is .Case | .Default | .BraceRight) {
+        let statement = parse_statement(mut p, .List)?
+        p.pending.push(statement)
+    }
+    let consequent = close_list(mut p, base)
+    push(mut p, start, .SwitchCase { condition, consequent })
+}

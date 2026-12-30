@@ -1,0 +1,285 @@
+// Programs, imports and exports. See docs/design.md.
+namespace javascript
+
+priv fn parse_program(mut p: Parser) fails { SyntaxError } {
+    let goal = p.goal
+    if byte_at(p.src, 0) == '#' && byte_at(p.src, 1) == '!' {
+        p.lexeme.end = skip_line_comment(mut p, 0, .Hashbang).to_u32()
+    }
+    p.context = Context {
+        strict: goal == .Module, in_async: goal == .Module, in_function: goal == .CommonJs, allow_new_target: goal == .CommonJs,
+    }
+    enter_scope(mut p, match goal {
+        .Module => ScopeKind.Module
+        .Script => .Script
+        .CommonJs => .Function
+    })
+    next(mut p)?
+    adopt_directives(mut p, true)?
+    let body = parse_statements(mut p, .End, true)?
+    check_local_exports(p)?
+    let _ = push_span(mut p, 0, p.src.len().to_u32(), .Program { body, goal })
+}
+
+priv fn check_module_item(p: Parser, place: Place) fails { SyntaxError } {
+    if place != .List || current_scope(p).kind != .Module { fail error_at(.ModuleOnly, p.lexeme.start) }
+}
+
+priv fn parse_import(mut p: Parser, place: Place) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    check_module_item(p, place)?
+    next(mut p)?
+    let base = list_base(p)
+    let phase = import_phase(mut p)?
+    if phase != .Evaluation { next(mut p)? }
+    if token(p) != .String {
+        parse_import_clause(mut p, phase)?
+        expect_word(mut p, .From)?
+    }
+    let source = parse_string(mut p)?
+    let specifiers = close_list(mut p, base)
+    let attributes = parse_attributes(mut p)?
+    semicolon(mut p)?
+    push(mut p, start, .ImportDeclaration { specifiers, source, attributes, phase })
+}
+
+priv fn import_phase(mut p: Parser) -> ImportPhase fails { SyntaxError } {
+    if at_word(p, .Defer) { return if peek(mut p)?.token == .Star { .Defer } else { .Evaluation } }
+    if !at_word(p, .Source) { return .Evaluation }
+    let here = mark(p)
+    next(mut p)?
+    let is_source = token(p) == .Name
+    if at_word(p, .From) {
+        next(mut p)?
+        is_source = at_word(p, .From)
+    }
+    rewind(mut p, here)
+    if is_source { .Source } else { .Evaluation }
+}
+
+priv fn parse_import_clause(mut p: Parser, phase: ImportPhase) fails { SyntaxError } {
+    if token(p) == .Name {
+        let start = p.lexeme.start
+        let local = parse_import_binding(mut p)?
+        let specifier = push(mut p, start, .ImportDefaultSpecifier(local))
+        p.pending.push(specifier)
+        if phase == .Source || !eat(mut p, .Comma)? { return }
+    }
+    if token(p) == .Star {
+        let start = p.lexeme.start
+        next(mut p)?
+        expect_word(mut p, .As)?
+        let local = parse_import_binding(mut p)?
+        let specifier = push(mut p, start, .ImportNamespaceSpecifier(local))
+        p.pending.push(specifier)
+        return
+    }
+    expect(mut p, .BraceLeft)?
+    while token(p) != .BraceRight {
+        let specifier = parse_import_specifier(mut p)?
+        p.pending.push(specifier)
+        if token(p) != .BraceRight { expect(mut p, .Comma)? }
+    }
+    next(mut p)?
+}
+
+priv fn parse_import_binding(mut p: Parser) -> Id fails { SyntaxError } {
+    let local = parse_identifier(mut p)?
+    declare_pattern(mut p, local, LEXICAL)?
+    local
+}
+
+priv fn parse_import_specifier(mut p: Parser) -> Id fails { SyntaxError } {
+    let first = p.lexeme
+    let imported = parse_module_name(mut p)?
+    let local = if eat_word(mut p, .As)? {
+        parse_import_binding(mut p)?
+    } else {
+        check_reference(mut p, first)?
+        let copy = push_span(mut p, first.start, first.end, .Identifier(first.name))
+        declare_pattern(mut p, copy, LEXICAL)?
+        copy
+    }
+    push(mut p, first.start, .ImportSpecifier { imported, local })
+}
+
+priv fn check_reference(mut p: Parser, first: Lexeme) fails { SyntaxError } {
+    if first.token != .Name {
+        fail if is_word(first.token) { error_at(.ReservedWord, first.start) } else { error_at(.UnexpectedToken, first.start) }
+    }
+    check_identifier(mut p, first.name, first.start)?
+}
+
+priv fn parse_module_name(mut p: Parser) -> Id fails { SyntaxError } {
+    if token(p) != .String { return parse_identifier_name(mut p)? }
+    if has_surrogate(p.tree.names.bytes(p.lexeme.name)) { fail error_at(.LoneSurrogate, p.lexeme.start) }
+    parse_string(mut p)?
+}
+
+priv fn parse_attributes(mut p: Parser) -> List fails { SyntaxError } {
+    if !eat(mut p, .With)? { return EMPTY_LIST }
+    let base = list_base(p)
+    expect(mut p, .BraceLeft)?
+    enter_scope(mut p, .Block)
+    while token(p) != .BraceRight {
+        let attribute = parse_attribute(mut p)?
+        p.pending.push(attribute)
+        if token(p) != .BraceRight { expect(mut p, .Comma)? }
+    }
+    exit_scope(mut p)
+    next(mut p)?
+    close_list(mut p, base)
+}
+
+priv fn parse_attribute(mut p: Parser) -> Id fails { SyntaxError } {
+    let start = p.lexeme.start
+    let name = p.lexeme.name
+    let key = if token(p) == .String { parse_string(mut p)? } else { parse_identifier_name(mut p)? }
+    if is_declared_here(p, name) { fail error_at(.DuplicateAttribute, start) }
+    bind(mut p, name, LEXICAL)
+    expect(mut p, .Colon)?
+    let value = parse_string(mut p)?
+    push(mut p, start, .ImportAttribute { key, value })
+}
+
+priv fn parse_export(mut p: Parser, start: u32, decorators: List, place: Place) -> Id fails { SyntaxError } {
+    check_module_item(p, place)?
+    next(mut p)?
+    if decorators != EMPTY_LIST && !(token(p) is .Class | .Default) { fail error_at(.InvalidDecorator, start) }
+    match token(p) {
+        .Star => parse_export_all(mut p, start)?
+        .Default => parse_export_default(mut p, start, decorators)?
+        .BraceLeft => parse_export_list(mut p, start)?
+        _ => parse_export_declaration(mut p, start, decorators)?
+    }
+}
+
+priv fn parse_export_all(mut p: Parser, start: u32) -> Id fails { SyntaxError } {
+    let exported = none()
+    next(mut p)?
+    if eat_word(mut p, .As)? {
+        export_name(mut p, p.lexeme.name, p.lexeme.start)?
+        exported = some(parse_module_name(mut p)?)
+    }
+    expect_word(mut p, .From)?
+    let source = parse_string(mut p)?
+    let attributes = parse_attributes(mut p)?
+    semicolon(mut p)?
+    push(mut p, start, .ExportAllDeclaration { exported, source, attributes })
+}
+
+priv fn parse_export_default(mut p: Parser, start: u32, decorators: List) -> Id fails { SyntaxError } {
+    export_name(mut p, word(.Default), p.lexeme.start)?
+    next(mut p)?
+    let value_start = p.lexeme.start
+    let is_async = at_word(p, .Async) && is_function_ahead(mut p)?
+    if is_async { next(mut p)? }
+    let declaration = match token(p) {
+        .Function => {
+            next(mut p)?
+            parse_function_declaration(mut p, value_start, is_async, .DefaultDeclaration)?
+        }
+        .Class | .At => parse_exported_class(mut p, start, decorators, .DefaultDeclaration)?
+        _ => {
+            if decorators != EMPTY_LIST { fail error_at(.InvalidDecorator, start) }
+            let expression = parse_assign(mut p, true)?
+            semicolon(mut p)?
+            expression
+        }
+    }
+    push(mut p, start, .ExportDefaultDeclaration(declaration))
+}
+
+priv fn is_function_ahead(mut p: Parser) -> bool fails { SyntaxError } {
+    let ahead = peek(mut p)?
+    ahead.token == .Function && !ahead.newline
+}
+
+priv fn parse_exported_class(mut p: Parser, start: u32, decorators: List, form: Form) -> Id fails { SyntaxError } {
+    if decorators != EMPTY_LIST { return parse_class(mut p, start, decorators, form)? }
+    let class_start = p.lexeme.start
+    let own_decorators = parse_decorators(mut p)?
+    parse_class(mut p, class_start, own_decorators, form)?
+}
+
+priv fn parse_export_declaration(mut p: Parser, start: u32, decorators: List) -> Id fails { SyntaxError } {
+    let is_class = token(p) is .Class | .At
+    let kind = declaration_kind(mut p, .List, false)?
+    let is_function = token(p) == .Function || at_word(p, .Async) && is_function_ahead(mut p)?
+    let is_variable = kind is .Some(.Var) | .Some(.Let) | .Some(.Const)
+    if !is_class && !is_function && !is_variable { fail unexpected(p) }
+    let declaration = if is_class {
+        parse_exported_class(mut p, start, decorators, .Declaration)?
+    } else {
+        parse_statement(mut p, .List)?
+    }
+    export_declared(mut p, declaration)?
+    push(mut p, start, .ExportNamedDeclaration {
+        declaration: some(declaration), specifiers: EMPTY_LIST, source: none(), attributes: EMPTY_LIST,
+    })
+}
+
+priv fn export_declared(mut p: Parser, declaration: Id) fails { SyntaxError } {
+    match data(p, declaration) {
+        .FunctionDeclaration(function) => {
+            if function.name.get() is .Some(id) { declare_pattern(mut p, id, EXPORTED)? }
+        }
+        .ClassDeclaration(class) => {
+            if class.name.get() is .Some(id) { declare_pattern(mut p, id, EXPORTED)? }
+        }
+        .VariableDeclaration { declarations, .. } => {
+            for i in 0..list_len(p, declarations) {
+                if data(p, item(p, declarations, i)) is .VariableDeclarator { target, .. } {
+                    declare_pattern(mut p, target, EXPORTED)?
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn parse_export_list(mut p: Parser, start: u32) -> Id fails { SyntaxError } {
+    let base = list_base(p)
+    let first_use = p.local_exports.len()
+    let bad_local: Option<Lexeme> = .None
+    next(mut p)?
+    while token(p) != .BraceRight {
+        let local = p.lexeme
+        if local.token != .Name && bad_local.is_none() { bad_local = .Some(local) }
+        let specifier = parse_export_specifier(mut p)?
+        p.pending.push(specifier)
+        p.local_exports.push(NameUse { name: local.name, at: local.start })
+        if token(p) != .BraceRight { expect(mut p, .Comma)? }
+    }
+    next(mut p)?
+    let specifiers = close_list(mut p, base)
+    let source = none()
+    let attributes = EMPTY_LIST
+    if eat_word(mut p, .From)? {
+        source = some(parse_string(mut p)?)
+        attributes = parse_attributes(mut p)?
+        p.local_exports.truncate(first_use)
+    } else {
+        if bad_local is .Some(first) { check_reference(mut p, first)? }
+        for i in first_use..p.local_exports.len() {
+            let use_ = p.local_exports[i]
+            check_identifier(mut p, use_.name, use_.at)?
+        }
+    }
+    semicolon(mut p)?
+    push(mut p, start, .ExportNamedDeclaration { declaration: none(), specifiers, source, attributes })
+}
+
+priv fn parse_export_specifier(mut p: Parser) -> Id fails { SyntaxError } {
+    let first = p.lexeme
+    let local = parse_module_name(mut p)?
+    let exported_at = first
+    let exported = if eat_word(mut p, .As)? {
+        exported_at = p.lexeme
+        parse_module_name(mut p)?
+    } else {
+        push_span(mut p, first.start, first.end, data(p, local))
+    }
+    export_name(mut p, exported_at.name, exported_at.start)?
+    push(mut p, first.start, .ExportSpecifier { local, exported })
+}

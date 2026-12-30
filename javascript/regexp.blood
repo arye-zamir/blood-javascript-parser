@@ -1,0 +1,631 @@
+// Early errors of regular expression literals. See docs/design.md.
+namespace javascript
+
+priv const MAX_REGEXP_DEPTH: u32 = 1000
+priv const NO_POINT: u32 = 4294967295
+priv const LARGEST_COUNT: u64 = 9007199254740991
+
+priv const LONE_PROPERTIES: [str; 98] = [
+    "AHex", "ASCII", "ASCII_Hex_Digit", "Alpha", "Alphabetic", "Any", "Assigned", "Bidi_C", "Bidi_Control", "Bidi_M",
+    "Bidi_Mirrored", "CI", "CWCF", "CWCM", "CWKCF", "CWL", "CWT", "CWU", "Case_Ignorable", "Cased",
+    "Changes_When_Casefolded", "Changes_When_Casemapped", "Changes_When_Lowercased", "Changes_When_NFKC_Casefolded",
+    "Changes_When_Titlecased", "Changes_When_Uppercased", "DI", "Dash", "Default_Ignorable_Code_Point", "Dep",
+    "Deprecated", "Dia", "Diacritic", "EBase", "EComp", "EMod", "EPres", "Emoji", "Emoji_Component", "Emoji_Modifier",
+    "Emoji_Modifier_Base", "Emoji_Presentation", "Ext", "ExtPict", "Extended_Pictographic", "Extender", "Gr_Base",
+    "Gr_Ext", "Grapheme_Base", "Grapheme_Extend", "Hex", "Hex_Digit", "IDC", "IDS", "IDSB", "IDST",
+    "IDS_Binary_Operator", "IDS_Trinary_Operator", "ID_Continue", "ID_Start", "Ideo", "Ideographic", "Join_C",
+    "Join_Control", "LOE", "Logical_Order_Exception", "Lower", "Lowercase", "Math", "NChar", "Noncharacter_Code_Point",
+    "Pat_Syn", "Pat_WS", "Pattern_Syntax", "Pattern_White_Space", "QMark", "Quotation_Mark", "RI", "Radical",
+    "Regional_Indicator", "SD", "STerm", "Sentence_Terminal", "Soft_Dotted", "Term", "Terminal_Punctuation", "UIdeo",
+    "Unified_Ideograph", "Upper", "Uppercase", "VS", "Variation_Selector", "White_Space", "XIDC", "XIDS",
+    "XID_Continue", "XID_Start", "space",
+]
+
+priv const STRING_PROPERTIES: [str; 7] = [
+    "Basic_Emoji", "Emoji_Keycap_Sequence", "RGI_Emoji", "RGI_Emoji_Flag_Sequence", "RGI_Emoji_Modifier_Sequence",
+    "RGI_Emoji_Tag_Sequence", "RGI_Emoji_ZWJ_Sequence",
+]
+
+priv struct RegExp {
+    src: [u8]
+    at: u64
+    end: u64
+    is_unicode: bool
+    is_sets: bool
+    has_names: bool
+    groups: u64
+    depth: u32
+    names: Names
+    taken: Vec<bool>
+    declared: Vec<Name>
+    references: Vec<NameUse>
+}
+
+@derive(Copy)
+priv struct Atom { point: u32, trail: u32 }
+
+@derive(Copy, Eq)
+@repr(u8)
+priv enum Content { Characters, Strings }
+
+priv fn check_regexp(src: [u8], from: u64, end: u64, flags_end: u64) fails { SyntaxError } {
+    let is_unicode = false
+    let is_sets = false
+    let seen: u32 = 0
+    for i in end + 1..flags_end {
+        let bit = flag_bit(src[i])
+        if bit == 0 || seen & bit != 0 { fail error_at(.InvalidRegExpFlags, i.to_u32()) }
+        seen |= bit
+        is_unicode = is_unicode || src[i] == 'u'
+        is_sets = is_sets || src[i] == 'v'
+    }
+    if is_unicode && is_sets { fail error_at(.InvalidRegExpFlags, (end + 1).to_u32()) }
+    let r = RegExp {
+        src, at: from, end, is_unicode: is_unicode || is_sets, is_sets, has_names: false, groups: 0, depth: 0,
+        names: Names { text: std.bytes.Bytes.new(), spans: [], hashes: [], slots: [] },
+        taken: [], declared: [], references: [],
+    }
+    r.count_groups()
+    r.disjunction()?
+    if r.at < r.end { fail r.invalid() }
+    for reference in r.references {
+        if !r.is_declared(reference.name) { fail error_at(.InvalidRegExp, reference.at) }
+    }
+}
+
+priv fn flag_bit(flag: u8) -> u32 {
+    match flag {
+        'd' => 1
+        'g' => 2
+        'i' => 4
+        'm' => 8
+        's' => 16
+        'u' => 32
+        'v' => 64
+        'y' => 128
+        _ => 0
+    }
+}
+
+@cold
+priv fn RegExp.invalid(r: RegExp) -> SyntaxError { error_at(.InvalidRegExp, r.at.to_u32()) }
+
+@inline
+priv fn RegExp.look(r: RegExp, offset: u64) -> u8 { if r.at + offset < r.end { r.src[r.at + offset] } else { 0 } }
+
+@inline
+priv fn RegExp.is_at(r: RegExp, c: u8) -> bool { r.at < r.end && r.src[r.at] == c }
+
+priv fn RegExp.eat(mut r: RegExp, c: u8) -> bool {
+    if !r.is_at(c) { return false }
+    r.at += 1
+    true
+}
+
+priv fn RegExp.expect(mut r: RegExp, c: u8) fails { SyntaxError } {
+    if !r.eat(c) { fail r.invalid() }
+}
+
+priv fn RegExp.descend(mut r: RegExp) fails { SyntaxError } {
+    if r.depth >= MAX_REGEXP_DEPTH { fail error_at(.TooDeep, r.at.to_u32()) }
+    r.depth += 1
+}
+
+priv fn RegExp.count_groups(mut r: RegExp) {
+    let in_class = false
+    let i = r.at
+    while i < r.end {
+        let c = r.src[i]
+        if c == '\\' { i += 1 }
+        if c == '[' { in_class = true }
+        if c == ']' { in_class = false }
+        if c == '(' && !in_class {
+            let is_special = i + 1 < r.end && r.src[i + 1] == '?'
+            let is_named = is_special && i + 3 < r.end && r.src[i + 2] == '<' && r.src[i + 3] != '=' && r.src[i + 3] != '!'
+            r.has_names = r.has_names || is_named
+            if is_named || !is_special { r.groups += 1 }
+        }
+        i += 1
+    }
+}
+
+priv fn RegExp.disjunction(mut r: RegExp) fails { SyntaxError } {
+    r.descend()?
+    let first = r.declared.len()
+    let alternative = first
+    while true {
+        while r.at < r.end && !r.is_at('|') && !r.is_at(')') { r.term()? }
+        if !r.eat('|') { break }
+        r.set_taken(alternative, false)
+        alternative = r.declared.len()
+    }
+    r.set_taken(first, true)
+    r.depth -= 1
+}
+
+priv fn RegExp.set_taken(mut r: RegExp, first: u64, is_taken: bool) {
+    for i in first..r.declared.len() {
+        let name = r.declared[i]
+        r.taken[name.raw] = is_taken
+    }
+}
+
+priv fn RegExp.is_declared(r: RegExp, name: Name) -> bool { name.raw < r.taken.len() && r.taken[name.raw] }
+
+priv fn RegExp.term(mut r: RegExp) fails { SyntaxError } {
+    let is_quantifiable = r.atom()?
+    let from = r.at
+    let is_quantified = r.quantifier()?
+    if is_quantified && !is_quantifiable { fail error_at(.InvalidRegExp, from.to_u32()) }
+}
+
+priv fn RegExp.atom(mut r: RegExp) -> bool fails { SyntaxError } {
+    match r.look(0) {
+        '^' | '$' => {
+            r.at += 1
+            false
+        }
+        '(' => r.group()?
+        '[' => {
+            r.class()?
+            true
+        }
+        '\\' => r.atom_escape()?
+        '*' | '+' | '?' => fail r.invalid()
+        '{' => {
+            if r.is_unicode || r.braces()? { fail r.invalid() }
+            r.at += 1
+            true
+        }
+        '}' | ']' if r.is_unicode => fail r.invalid()
+        _ => {
+            r.at += decode(r.src, r.at).width
+            true
+        }
+    }
+}
+
+priv fn RegExp.quantifier(mut r: RegExp) -> bool fails { SyntaxError } {
+    if r.is_at('{') {
+        if !r.braces()? {
+            if r.is_unicode { fail r.invalid() }
+            return false
+        }
+    } else if !r.eat('*') && !r.eat('+') && !r.eat('?') {
+        return false
+    }
+    let _ = r.eat('?')
+    true
+}
+
+priv fn RegExp.braces(mut r: RegExp) -> bool fails { SyntaxError } {
+    let from = r.at
+    r.at += 1
+    let least = r.count()
+    let most = least
+    if least.is_some() && r.eat(',') { most = if r.is_at('}') { .Some(LARGEST_COUNT) } else { r.count() } }
+    if least is .Some(low) && most is .Some(high) && r.eat('}') {
+        if low > high { fail error_at(.InvalidRegExp, from.to_u32()) }
+        return true
+    }
+    r.at = from
+    false
+}
+
+priv fn RegExp.count(mut r: RegExp) -> Option<u64> {
+    if !is_digit(r.look(0)) { return .None }
+    let value: u64 = 0
+    while is_digit(r.look(0)) {
+        value = std.num.min(value * 10 + (r.look(0) - '0').to_u64(), LARGEST_COUNT)
+        r.at += 1
+    }
+    .Some(value)
+}
+
+priv fn RegExp.group(mut r: RegExp) -> bool fails { SyntaxError } {
+    let is_quantifiable = true
+    r.at += 1
+    if r.eat('?') {
+        match r.look(0) {
+            '=' | '!' => {
+                is_quantifiable = !r.is_unicode
+                r.at += 1
+            }
+            '<' => {
+                if r.look(1) == '=' || r.look(1) == '!' {
+                    is_quantifiable = false
+                    r.at += 2
+                } else {
+                    r.declare_name()?
+                }
+            }
+            _ => r.modifiers()?
+        }
+    }
+    r.disjunction()?
+    r.expect(')')?
+    is_quantifiable
+}
+
+priv fn RegExp.modifiers(mut r: RegExp) fails { SyntaxError } {
+    let from = r.at
+    let seen: u32 = 0
+    let has_dash = false
+    while !r.is_at(':') {
+        let c = r.look(0)
+        if c == '-' && !has_dash {
+            has_dash = true
+        } else {
+            let bit = if c == 'i' || c == 'm' || c == 's' { flag_bit(c) } else { 0 }
+            if bit == 0 || seen & bit != 0 { fail r.invalid() }
+            seen |= bit
+        }
+        r.at += 1
+    }
+    if has_dash && seen == 0 { fail error_at(.InvalidRegExp, from.to_u32()) }
+    r.at += 1
+}
+
+priv fn RegExp.declare_name(mut r: RegExp) fails { SyntaxError } {
+    let from = r.at
+    let name = r.group_name()?
+    if r.is_declared(name) { fail error_at(.InvalidRegExp, from.to_u32()) }
+    extend_to(mut r.taken, name.raw.to_u64())
+    r.taken[name.raw] = true
+    r.declared.push(name)
+}
+
+priv fn RegExp.group_name(mut r: RegExp) -> Name fails { SyntaxError } {
+    r.expect('<')?
+    let text = std.bytes.Bytes.new()
+    while !r.is_at('>') {
+        if r.at >= r.end { fail r.invalid() }
+        let is_escape = r.is_at('\\')
+        let decoded = if is_escape { r.name_escape()? } else { decode(r.src, r.at) }
+        let is_valid = if text.is_empty() { is_start_point(decoded.point) } else { is_part_point(decoded.point) }
+        if !is_valid { fail r.invalid() }
+        push_encoded(mut text, decoded.point)
+        r.at += decoded.width
+    }
+    if text.is_empty() { fail r.invalid() }
+    r.at += 1
+    if r.names.slots.is_empty() { r.names = new_names() }
+    r.names.intern(text)
+}
+
+priv fn RegExp.name_escape(r: RegExp) -> Decoded fails { SyntaxError } {
+    let inside = r.src[..r.end]
+    if r.look(1) != 'u' { fail r.invalid() }
+    let .Some(escape) = joined_escape(inside, r.at + 2) else { fail r.invalid() }
+    Decoded { point: escape.point, width: escape.width + 2 }
+}
+
+priv fn joined_escape(src: [u8], at: u64) -> Option<Decoded> {
+    let .Some(lead) = unicode_escape(src, at) else { return .None }
+    let after = at + lead.width
+    let may_join = byte_at(src, at) != '{' && is_lead(lead.point) && byte_at(src, after) == '\\' && byte_at(src, after + 1) == 'u'
+    if !may_join { return .Some(lead) }
+    let .Some(trail) = hex_digits(src, after + 2, 4) else { return .Some(lead) }
+    if trail.point < TRAIL_HIGH || trail.point >= SURROGATE_END { return .Some(lead) }
+    .Some(Decoded { point: ASTRAL + ((lead.point - LEAD_HIGH) << 10) + (trail.point - TRAIL_HIGH), width: lead.width + 6 })
+}
+
+@inline
+priv fn is_lead(point: u32) -> bool { point >= LEAD_HIGH && point < TRAIL_HIGH }
+
+priv fn RegExp.atom_escape(mut r: RegExp) -> bool fails { SyntaxError } {
+    let c = r.look(1)
+    match c {
+        'b' | 'B' => {
+            r.at += 2
+            return false
+        }
+        'A' | 'z' | 'Z' if r.is_unicode => {
+            r.at += 2
+            return false
+        }
+        'k' if r.is_unicode || r.has_names => {
+            let at = r.at.to_u32()
+            r.at += 2
+            let name = r.group_name()?
+            r.references.push(NameUse { name, at })
+            return true
+        }
+        _ => {}
+    }
+    if r.is_unicode && c >= '1' && c <= '9' {
+        let from = r.at
+        r.at += 1
+        if r.count() is .Some(group) && group > r.groups { fail error_at(.InvalidRegExp, from.to_u32()) }
+        return true
+    }
+    if r.class_escape()? is .Some(_) { return true }
+    let _ = r.character_escape(false)?
+    true
+}
+
+priv fn RegExp.class_escape(mut r: RegExp) -> Option<Content> fails { SyntaxError } {
+    match r.look(1) {
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
+            r.at += 2
+            .Some(.Characters)
+        }
+        'p' | 'P' if r.is_unicode => .Some(r.property()?)
+        _ => .None
+    }
+}
+
+priv fn RegExp.property(mut r: RegExp) -> Content fails { SyntaxError } {
+    let from = r.at
+    let is_negated = r.look(1) == 'P'
+    r.at += 2
+    r.expect('{')?
+    let name = r.property_word()
+    let content = Content.Characters
+    let is_known = if r.eat('=') {
+        let value = r.property_word()
+        match std.text.from_utf8_lossy(r.src[name.from..name.to]) {
+            "General_Category" | "gc" => r.is_word_in(value, GENERAL_CATEGORIES)
+            "Script" | "sc" | "Script_Extensions" | "scx" => r.is_word_in(value, SCRIPTS)
+            _ => false
+        }
+    } else if r.is_word_in(name, LONE_PROPERTIES) || r.is_word_in(name, GENERAL_CATEGORIES) {
+        true
+    } else {
+        content = .Strings
+        r.is_sets && !is_negated && r.is_word_in(name, STRING_PROPERTIES)
+    }
+    if !is_known { fail error_at(.InvalidRegExp, from.to_u32()) }
+    r.expect('}')?
+    content
+}
+
+priv fn RegExp.property_word(mut r: RegExp) -> TextSpan {
+    let from = r.at
+    while is_ascii_part(r.look(0)) { r.at += 1 }
+    TextSpan { from, to: r.at }
+}
+
+priv fn RegExp.is_word_in(r: RegExp, span: TextSpan, sorted: [str]) -> bool {
+    let text = r.src[span.from..span.to]
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let middle = (low + high) / 2
+        match std.bytes.cmp(sorted[middle], text) {
+            .Equal => return true
+            .Less => low = middle + 1
+            .Greater => high = middle
+        }
+    }
+    false
+}
+
+priv fn RegExp.character_escape(mut r: RegExp, in_class: bool) -> u32 fails { SyntaxError } {
+    let from = r.at
+    let c = r.look(1)
+    r.at += 1
+    if r.at >= r.end { fail r.invalid() }
+    match c {
+        'f' => return r.simple_escape(0x0C)
+        'n' => return r.simple_escape(0x0A)
+        'r' => return r.simple_escape(0x0D)
+        't' => return r.simple_escape(0x09)
+        'v' => return r.simple_escape(0x0B)
+        'c' => return r.control_escape(in_class)?
+        'x' => {
+            if hex_digits(r.src[..r.end], r.at + 1, 2) is .Some(escape) {
+                r.at += 3
+                return escape.point
+            }
+        }
+        'u' => {
+            if r.unicode_value() is .Some(escape) {
+                r.at += escape.width + 1
+                return escape.point
+            }
+        }
+        _ => {}
+    }
+    if is_digit(c) { return r.digit_escape()? }
+    let decoded = decode(r.src, r.at)
+    let is_allowed = if r.is_unicode { is_syntax_character(c) || c == '/' || c == '-' && in_class } else { c != 'k' || !r.has_names }
+    if !is_allowed { fail error_at(.InvalidRegExp, from.to_u32()) }
+    r.at += decoded.width
+    decoded.point
+}
+
+priv fn RegExp.simple_escape(mut r: RegExp, point: u32) -> u32 {
+    r.at += 1
+    point
+}
+
+priv fn RegExp.unicode_value(r: RegExp) -> Option<Decoded> {
+    let inside = r.src[..r.end]
+    if r.is_unicode { joined_escape(inside, r.at + 1) } else { hex_digits(inside, r.at + 1, 4) }
+}
+
+priv fn RegExp.control_escape(mut r: RegExp, in_class: bool) -> u32 fails { SyntaxError } {
+    let c = r.look(1)
+    let lower = c | 32
+    let is_letter = lower >= 'a' && lower <= 'z'
+    let is_legacy = in_class && !r.is_unicode && (is_digit(c) || c == '_')
+    if is_letter || is_legacy {
+        r.at += 2
+        return (c & 31).to_u32()
+    }
+    if r.is_unicode { fail r.invalid() }
+    r.src[r.at - 1].to_u32()
+}
+
+priv fn RegExp.digit_escape(mut r: RegExp) -> u32 fails { SyntaxError } {
+    let c = r.look(0)
+    if r.is_unicode {
+        if c != '0' || is_digit(r.look(1)) { fail r.invalid() }
+        return r.simple_escape(0)
+    }
+    if !is_octal(c) { return r.simple_escape(c.to_u32()) }
+    let point: u32 = 0
+    let last = r.at + 3
+    while r.at < last && is_octal(r.look(0)) {
+        let longer = point * 8 + (r.look(0) - '0').to_u32()
+        if longer > LARGEST_OCTAL_ESCAPE { break }
+        point = longer
+        r.at += 1
+    }
+    point
+}
+
+@inline
+priv fn is_syntax_character(c: u8) -> bool {
+    c is '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+}
+
+priv fn RegExp.class(mut r: RegExp) fails { SyntaxError } {
+    if r.is_sets {
+        let _ = r.set_class()?
+        return
+    }
+    r.at += 1
+    let _ = r.eat('^')
+    let carried: Option<Atom> = .None
+    while carried.is_some() || !r.is_at(']') {
+        if r.at >= r.end { fail r.invalid() }
+        let left = if carried is .Some(atom) { atom } else { r.class_atom()? }
+        carried = .None
+        if !r.is_at('-') || r.look(1) == ']' { continue }
+        let dash = r.at
+        r.at += 1
+        if r.at >= r.end { fail r.invalid() }
+        let right = r.class_atom()?
+        let is_range = left.point != NO_POINT && right.point != NO_POINT
+        if !is_range && r.is_unicode || is_range && left.trail > right.point { fail error_at(.InvalidRegExp, dash.to_u32()) }
+        if right.point != right.trail { carried = .Some(Atom { point: right.trail, trail: right.trail }) }
+    }
+    r.at += 1
+}
+
+priv fn RegExp.class_atom(mut r: RegExp) -> Atom fails { SyntaxError } {
+    if !r.is_at('\\') {
+        let decoded = decode(r.src, r.at)
+        r.at += decoded.width
+        return r.atom_of(decoded.point)
+    }
+    if r.look(1) == 'b' {
+        r.at += 2
+        return r.atom_of(0x08)
+    }
+    if r.class_escape()? is .Some(_) { return Atom { point: NO_POINT, trail: NO_POINT } }
+    let point = r.character_escape(true)?
+    r.atom_of(point)
+}
+
+priv fn RegExp.atom_of(r: RegExp, point: u32) -> Atom {
+    if r.is_unicode || point < ASTRAL { return Atom { point, trail: point } }
+    let offset = point - ASTRAL
+    Atom { point: LEAD_HIGH + (offset >> 10), trail: TRAIL_HIGH + (offset & 0x3FF) }
+}
+
+priv fn RegExp.set_class(mut r: RegExp) -> Content fails { SyntaxError } {
+    let from = r.at
+    r.descend()?
+    r.at += 1
+    let is_negated = r.eat('^')
+    let content = if r.is_at(']') { Content.Characters } else { r.set_contents()? }
+    r.expect(']')?
+    if is_negated && content == .Strings { fail error_at(.InvalidRegExp, from.to_u32()) }
+    r.depth -= 1
+    content
+}
+
+priv fn RegExp.set_contents(mut r: RegExp) -> Content fails { SyntaxError } {
+    let content = r.set_operand()?
+    if r.is_pair('&') || r.is_pair('-') {
+        let operator = r.look(0)
+        while r.is_pair(operator) {
+            r.at += 2
+            if operator == '&' && r.is_at('&') { fail r.invalid() }
+            let operand = r.set_member()?
+            if operator == '&' && operand == .Characters { content = .Characters }
+        }
+        if !r.is_at(']') { fail r.invalid() }
+        return content
+    }
+    while r.at < r.end && !r.is_at(']') {
+        if r.set_operand()? == .Strings { content = .Strings }
+    }
+    content
+}
+
+@inline
+priv fn RegExp.is_pair(r: RegExp, c: u8) -> bool { r.is_at(c) && r.look(1) == c }
+
+priv fn RegExp.set_operand(mut r: RegExp) -> Content fails { SyntaxError } {
+    if r.starts_set() { return r.set_member()? }
+    let left = r.set_character()?
+    if !r.is_at('-') || r.look(1) == '-' { return .Characters }
+    let dash = r.at
+    r.at += 1
+    let right = r.set_character()?
+    if left > right { fail error_at(.InvalidRegExp, dash.to_u32()) }
+    if r.is_pair('&') || r.is_pair('-') { fail r.invalid() }
+    .Characters
+}
+
+priv fn RegExp.starts_set(r: RegExp) -> bool {
+    r.is_at('[') || r.is_at('\\') && r.look(1) is 'q' | 'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'p' | 'P'
+}
+
+priv fn RegExp.set_member(mut r: RegExp) -> Content fails { SyntaxError } {
+    if r.is_at('[') { return r.set_class()? }
+    if r.is_at('\\') && r.look(1) == 'q' { return r.string_literals()? }
+    if r.class_escape()? is .Some(content) { return content }
+    let _ = r.set_character()?
+    .Characters
+}
+
+priv fn RegExp.string_literals(mut r: RegExp) -> Content fails { SyntaxError } {
+    let content = Content.Characters
+    let length: u64 = 0
+    r.at += 2
+    r.expect('{')?
+    while true {
+        let closes = r.is_at('}')
+        if closes || r.is_at('|') {
+            if length != 1 { content = .Strings }
+            length = 0
+            r.at += 1
+            if closes { return content }
+            continue
+        }
+        let _ = r.set_character()?
+        length += 1
+    }
+    content
+}
+
+priv fn RegExp.set_character(mut r: RegExp) -> u32 fails { SyntaxError } {
+    if r.at >= r.end { fail r.invalid() }
+    let c = r.look(0)
+    if c == '\\' {
+        let escaped = r.look(1)
+        if escaped == 'b' || is_set_punctuator(escaped) {
+            r.at += 2
+            return if escaped == 'b' { 0x08 } else { escaped.to_u32() }
+        }
+        return r.character_escape(true)?
+    }
+    let is_reserved = c is '(' | ')' | '[' | ']' | '{' | '}' | '/' | '-' | '|' || r.is_pair(c) && is_doubled_punctuator(c)
+    if is_reserved { fail r.invalid() }
+    let decoded = decode(r.src, r.at)
+    r.at += decoded.width
+    decoded.point
+}
+
+priv fn is_set_punctuator(c: u8) -> bool {
+    c is '&' | '-' | '!' | '#' | '%' | ',' | ':' | ';' | '<' | '=' | '>' | '@' | '`' | '~'
+}
+
+priv fn is_doubled_punctuator(c: u8) -> bool {
+    c is '&' | '!' | '#' | '$' | '%' | '*' | '+' | ',' | '.' | ':' | ';' | '<' | '=' | '>' | '?' | '@' | '^' | '`' | '~'
+}

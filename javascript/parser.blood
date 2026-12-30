@@ -1,0 +1,281 @@
+// Parser state, lookahead and the entry point. See docs/design.md.
+namespace javascript
+
+priv const NOWHERE: u32 = 4294967295
+priv const DEFAULT_MAX_DEPTH: u32 = 1000
+priv const MAX_SOURCE: u64 = 4294967294
+
+@derive(Copy)
+pub struct Options { pub goal: Goal = .Module, pub max_depth: u32 = DEFAULT_MAX_DEPTH }
+
+@derive(Copy)
+priv struct Context {
+    strict: bool = false
+    in_function: bool = false
+    in_async: bool = false
+    in_generator: bool = false
+    in_static_block: bool = false
+    forbids_arguments: bool = false
+    allow_super: bool = false
+    allow_super_call: bool = false
+    allow_new_target: bool = false
+}
+
+@derive(Copy)
+priv struct Lexeme {
+    token: Token
+    newline: bool
+    escaped: bool
+    octal: bool
+    invalid: bool
+    name: Name
+    start: u32
+    end: u32
+}
+
+@derive(Copy)
+priv struct Mark { lexeme: Lexeme, previous_end: u32, comments: u64 }
+
+@derive(Copy, Eq)
+@repr(u8)
+priv enum LabelKind { Plain, Loop, Switch }
+
+@derive(Copy)
+priv struct Label { name: OptionalName, kind: LabelKind, statement: u32 }
+
+@derive(Copy)
+priv struct Unresolved { object: Id, error: SyntaxError }
+
+@derive(Copy)
+priv struct Suspensions { yields: u32, awaits: u32, await_names: u32 }
+
+priv struct Parser {
+    src: [u8]
+    tree: Tree
+    goal: Goal
+    lexeme: Lexeme
+    previous_end: u32
+    number: f64
+    scratch: std.bytes.Bytes
+    context: Context
+    suspensions: Suspensions
+    arrow_at: u32
+    arrow_allows_in: bool
+    depth: u32
+    max_depth: u32
+    pending: Vec<Id>
+    labels: Vec<Label>
+    first_label: u64
+    unresolved: Vec<Unresolved>
+    parenthesized: Vec<Id>
+    rests_before_comma: Vec<Id>
+    scopes: Vec<Scope>
+    bindings: Bindings
+    private_names: Bindings
+    private_uses: Vec<NameUse>
+    class_depth: u32
+    exported_marks: Vec<bool>
+    local_exports: Vec<NameUse>
+}
+
+pub fn parse(source: str, options: Options = Options {}) -> Tree fails { SyntaxError } {
+    if source.len() > MAX_SOURCE { fail SyntaxError { reason: .TooLong, at: 0 } }
+    let p = new_parser(source, options)
+    p.tree.links.push(Id { raw: 0 })
+    parse_program(mut p)?
+    move p.tree
+}
+
+priv fn new_parser(src: [u8], options: Options) -> Parser {
+    let estimated_nodes = src.len() / 6 + 16
+    Parser {
+        src,
+        tree: Tree {
+            names: new_names(),
+            nodes: Vec.with_capacity(estimated_nodes),
+            links: Vec.with_capacity(estimated_nodes),
+            numbers: [],
+            comments: [],
+        },
+        goal: options.goal,
+        lexeme: Lexeme {
+            token: .End, newline: false, escaped: false, octal: false, invalid: false,
+            name: word(.Break), start: 0, end: 0,
+        },
+        previous_end: 0,
+        number: 0.0,
+        scratch: std.bytes.Bytes.new(),
+        context: Context { strict: options.goal == .Module },
+        suspensions: no_suspensions(),
+        arrow_at: NOWHERE,
+        arrow_allows_in: true,
+        depth: 0,
+        max_depth: options.max_depth,
+        pending: [],
+        labels: [],
+        first_label: 0,
+        unresolved: [],
+        parenthesized: [],
+        rests_before_comma: [],
+        scopes: [],
+        bindings: new_bindings(),
+        private_names: new_bindings(),
+        private_uses: [],
+        class_depth: 0,
+        exported_marks: [],
+        local_exports: [],
+    }
+}
+
+@inline
+priv fn no_suspensions() -> Suspensions { Suspensions { yields: NOWHERE, awaits: NOWHERE, await_names: NOWHERE } }
+
+@inline
+priv fn error_at(reason: Reason, at: u32) -> SyntaxError { SyntaxError { reason, at } }
+
+@cold
+priv fn unexpected(p: Parser) -> SyntaxError {
+    if p.lexeme.token == .End {
+        error_at(.UnexpectedEnd, p.lexeme.start)
+    } else {
+        error_at(.UnexpectedToken, p.lexeme.start)
+    }
+}
+
+@inline
+priv fn token(p: Parser) -> Token { p.lexeme.token }
+
+@inline
+priv fn at_word(p: Parser, w: Word) -> bool {
+    p.lexeme.token == .Name && p.lexeme.name == word(w) && !p.lexeme.escaped
+}
+
+@inline
+priv fn eat(mut p: Parser, expected: Token) -> bool fails { SyntaxError } {
+    if p.lexeme.token != expected { return false }
+    next(mut p)?
+    true
+}
+
+priv fn eat_word(mut p: Parser, w: Word) -> bool fails { SyntaxError } {
+    if !at_word(p, w) { return false }
+    next(mut p)?
+    true
+}
+
+@inline
+priv fn expect(mut p: Parser, expected: Token) fails { SyntaxError } {
+    if p.lexeme.token != expected { fail unexpected(p) }
+    next(mut p)?
+}
+
+priv fn expect_word(mut p: Parser, w: Word) fails { SyntaxError } {
+    if !at_word(p, w) {
+        let is_escaped = p.lexeme.token == .Name && p.lexeme.name == word(w)
+        fail if is_escaped { error_at(.EscapedKeyword, p.lexeme.start) } else { unexpected(p) }
+    }
+    next(mut p)?
+}
+
+@inline
+priv fn ends_statement(p: Parser) -> bool {
+    p.lexeme.newline || p.lexeme.token == .BraceRight || p.lexeme.token == .End
+}
+
+@inline
+priv fn semicolon(mut p: Parser) fails { SyntaxError } {
+    if p.lexeme.token == .Semicolon {
+        next(mut p)?
+    } else if !ends_statement(p) {
+        fail unexpected(p)
+    }
+}
+
+@inline
+priv fn mark(p: Parser) -> Mark {
+    Mark { lexeme: p.lexeme, previous_end: p.previous_end, comments: p.tree.comments.len() }
+}
+
+@inline
+priv fn rewind(mut p: Parser, to: Mark) {
+    p.lexeme = to.lexeme
+    p.previous_end = to.previous_end
+    p.tree.comments.truncate(to.comments)
+}
+
+priv fn peek(mut p: Parser) -> Lexeme fails { SyntaxError } {
+    let here = mark(p)
+    next(mut p)?
+    let ahead = p.lexeme
+    rewind(mut p, here)
+    ahead
+}
+
+@inline
+priv fn push(mut p: Parser, start: u32, data: Data) -> Id { push_span(mut p, start, p.previous_end, data) }
+
+@inline
+priv fn push_span(mut p: Parser, start: u32, end: u32, data: Data) -> Id {
+    let raw = p.tree.nodes.len().to_u32()
+    p.tree.nodes.push(Node { start, end, data })
+    Id { raw }
+}
+
+@inline
+priv fn data(p: Parser, id: Id) -> Data { p.tree.nodes[id.raw].data }
+
+@inline
+priv fn start_of(p: Parser, id: Id) -> u32 { p.tree.nodes[id.raw].start }
+
+@inline
+priv fn set_data(mut p: Parser, id: Id, changed: Data) { p.tree.nodes[id.raw].data = changed }
+
+@inline
+priv fn list_base(p: Parser) -> u64 { p.pending.len() }
+
+priv const EMPTY_LIST: List = List { from: 0 }
+
+priv fn close_list(mut p: Parser, base: u64) -> List {
+    let from = p.tree.links.len().to_u32()
+    let len = p.pending.len() - base
+    if len == 0 { return EMPTY_LIST }
+    p.tree.links.push(Id { raw: len.to_u32() })
+    for i in base..base + len {
+        p.tree.links.push(p.pending[i])
+    }
+    p.pending.truncate(base)
+    List { from }
+}
+
+@inline
+priv fn item(p: Parser, list: List, index: u64) -> Id { p.tree.links[list.from.to_u64() + 1 + index] }
+
+@inline
+priv fn list_len(p: Parser, list: List) -> u64 { p.tree.links[list.from].raw.to_u64() }
+
+@inline
+priv fn descend(mut p: Parser) fails { SyntaxError } {
+    if p.depth >= p.max_depth { fail error_at(.TooDeep, p.lexeme.start) }
+    p.depth += 1
+}
+
+@inline
+priv fn ascend(mut p: Parser) { p.depth -= 1 }
+
+priv fn extend_to(mut marks: Vec<bool>, index: u64) {
+    let need = index + 1
+    if marks.len() >= need { return }
+    marks.reserve(need - marks.len())
+    while marks.len() < need { marks.push(false) }
+}
+
+priv fn contains_id(ids: Vec<Id>, id: Id) -> bool {
+    let low: u64 = 0
+    let high = ids.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if ids[middle].raw == id.raw { return true }
+        if ids[middle].raw < id.raw { low = middle + 1 } else { high = middle }
+    }
+    false
+}

@@ -1,0 +1,202 @@
+// The syntax tree. See docs/design.md and docs/usage.md.
+namespace javascript
+
+priv const ABSENT: u32 = 4294967295
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Id { priv raw: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct OptionalId { priv raw: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct List { priv from: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct Number { priv raw: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct OptionalName { priv raw: u32 }
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum Goal { Module, Script, CommonJs }
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum VariableKind { Var, Let, Const, Using, AwaitUsing }
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum PropertyKind { Init, Method, Get, Set }
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum MethodKind { Constructor, Method, Get, Set }
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum ImportPhase { Evaluation, Defer, Source }
+
+@derive(Copy, Eq, Show)
+pub struct Function { pub name: OptionalId, pub params: List, pub body: Id, pub is_async: bool, pub is_generator: bool }
+
+@derive(Copy, Eq, Show)
+pub struct Class { pub name: OptionalId, pub super_class: OptionalId, pub body: Id, pub decorators: List }
+
+@derive(Copy, Eq, Show)
+pub struct Field { pub key: Id, pub value: OptionalId, pub decorators: List, pub computed: bool, pub is_static: bool }
+
+@derive(Copy, Eq, Show)
+pub enum Data {
+    Program { body: List, goal: Goal }
+    Hole
+
+    ExpressionStatement { expression: Id, directive: bool }
+    BlockStatement(List)
+    EmptyStatement
+    DebuggerStatement
+    WithStatement { object: Id, body: Id }
+    ReturnStatement(OptionalId)
+    LabeledStatement { label: Id, body: Id }
+    BreakStatement(OptionalId)
+    ContinueStatement(OptionalId)
+    IfStatement { condition: Id, consequent: Id, alternate: OptionalId }
+    SwitchStatement { discriminant: Id, cases: List }
+    SwitchCase { condition: OptionalId, consequent: List }
+    ThrowStatement(Id)
+    TryStatement { block: Id, handler: OptionalId, finalizer: OptionalId }
+    CatchClause { param: OptionalId, body: Id }
+    WhileStatement { condition: Id, body: Id }
+    DoWhileStatement { body: Id, condition: Id }
+    ForStatement { init: OptionalId, condition: OptionalId, update: OptionalId, body: Id }
+    ForInStatement { left: Id, right: Id, body: Id }
+    ForOfStatement { left: Id, right: Id, body: Id, is_await: bool }
+    FunctionDeclaration(Function)
+    VariableDeclaration { kind: VariableKind, declarations: List }
+    VariableDeclarator { target: Id, init: OptionalId }
+
+    Identifier(Name)
+    PrivateIdentifier(Name)
+    NullLiteral
+    BooleanLiteral(bool)
+    NumericLiteral(Number)
+    StringLiteral(Name)
+    BigIntLiteral(Name)
+    RegExpLiteral { pattern: Name, flags: Name }
+    ThisExpression
+    Super
+    ArrayExpression(List)
+    ObjectExpression(List)
+    Property { key: Id, value: Id, kind: PropertyKind, computed: bool, shorthand: bool }
+    SpreadElement(Id)
+    FunctionExpression(Function)
+    ArrowFunctionExpression { params: List, body: Id, is_async: bool, is_expression: bool }
+    UnaryExpression { operator: UnaryOperator, argument: Id }
+    UpdateExpression { operator: UpdateOperator, prefix: bool, argument: Id }
+    BinaryExpression { operator: BinaryOperator, left: Id, right: Id }
+    LogicalExpression { operator: LogicalOperator, left: Id, right: Id }
+    AssignmentExpression { operator: AssignmentOperator, left: Id, right: Id }
+    ConditionalExpression { condition: Id, consequent: Id, alternate: Id }
+    CallExpression { callee: Id, arguments: List, optional: bool }
+    NewExpression { callee: Id, arguments: List }
+    MemberExpression { object: Id, property: Id, computed: bool, optional: bool }
+    ChainExpression(Id)
+    SequenceExpression(List)
+    YieldExpression { argument: OptionalId, delegate: bool }
+    AwaitExpression(Id)
+    TemplateLiteral { quasis: List, expressions: List }
+    TemplateElement { cooked: OptionalName, tail: bool }
+    TaggedTemplateExpression { tag: Id, quasi: Id }
+    MetaProperty { meta: Id, property: Id }
+    ImportExpression { source: Id, options: OptionalId, phase: ImportPhase }
+
+    ObjectPattern(List)
+    ArrayPattern(List)
+    AssignmentPattern { left: Id, right: Id }
+    RestElement(Id)
+
+    ClassDeclaration(Class)
+    ClassExpression(Class)
+    ClassBody(List)
+    MethodDefinition { key: Id, value: Id, decorators: List, kind: MethodKind, computed: bool, is_static: bool }
+    PropertyDefinition(Field)
+    AccessorProperty(Field)
+    StaticBlock(List)
+    Decorator(Id)
+
+    ImportDeclaration { specifiers: List, source: Id, attributes: List, phase: ImportPhase }
+    ImportSpecifier { imported: Id, local: Id }
+    ImportDefaultSpecifier(Id)
+    ImportNamespaceSpecifier(Id)
+    ImportAttribute { key: Id, value: Id }
+    ExportNamedDeclaration { declaration: OptionalId, specifiers: List, source: OptionalId, attributes: List }
+    ExportSpecifier { local: Id, exported: Id }
+    ExportDefaultDeclaration(Id)
+    ExportAllDeclaration { exported: OptionalId, source: Id, attributes: List }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Node { pub start: u32, pub end: u32, pub data: Data }
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum CommentKind { Line, Block, HtmlOpen, HtmlClose, Hashbang }
+
+@derive(Copy, Eq, Show)
+pub struct Comment { pub start: u32, pub end: u32, pub kind: CommentKind }
+
+pub struct Tree {
+    pub names: Names
+    priv nodes: Vec<Node>
+    priv links: Vec<Id>
+    priv numbers: Vec<f64>
+    priv comments: Vec<Comment>
+}
+
+@inline
+pub fn OptionalId.get(id: OptionalId) -> Option<Id> {
+    if id.raw == ABSENT { .None } else { .Some(Id { raw: id.raw }) }
+}
+
+@inline
+pub fn OptionalName.get(name: OptionalName) -> Option<Name> {
+    if name.raw == ABSENT { .None } else { .Some(Name { raw: name.raw }) }
+}
+
+@inline
+priv fn some(id: Id) -> OptionalId { OptionalId { raw: id.raw } }
+
+@inline
+priv fn none() -> OptionalId { OptionalId { raw: ABSENT } }
+
+pub fn Tree.root(tree: Tree) -> Id { Id { raw: (tree.nodes.len() - 1).to_u32() } }
+
+pub fn Tree.nodes(tree: Tree) -> [Node] { tree.nodes }
+
+pub fn Tree.comments(tree: Tree) -> [Comment] { tree.comments }
+
+@inline
+pub fn Tree.node(tree: Tree, id: Id) -> Node { tree.nodes[id.raw] }
+
+@inline
+pub fn Tree.data(tree: Tree, id: Id) -> Data { tree.nodes[id.raw].data }
+
+@inline
+pub fn Tree.items(tree: Tree, list: List) -> [Id] {
+    let from = list.from.to_u64() + 1
+    let len = tree.links[list.from].raw.to_u64()
+    tree.links.view_of()[from..from + len]
+}
+
+pub fn Tree.number(tree: Tree, number: Number) -> f64 { tree.numbers[number.raw] }
+
+pub fn Tree.bytes(tree: Tree, name: Name) -> [u8] { tree.names.bytes(name) }
+
+pub fn Tree.text(tree: Tree, name: Name) -> str { std.text.from_utf8_lossy(tree.names.bytes(name)) }
+
+@inline
+pub fn Id.index(id: Id) -> u64 { id.raw.to_u64() }
+
+@inline
+pub fn Tree.id_at(tree: Tree, index: u64) -> Id requires index < tree.nodes.len() { Id { raw: index.to_u32() } }
